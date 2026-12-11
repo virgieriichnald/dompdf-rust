@@ -3084,3 +3084,15 @@ fn nth_child_stripes_count_per_parent() {
     assert_eq!(raw.matches("1 0 0 rg").count(), 3);
     assert_eq!(raw.matches("0 0 1 rg").count(), 1);
 }
+
+#[test]
+fn class_prefilter_keeps_matching_selectors() {
+    let pdf = html2pdf_rs::render_html(
+        "<style>div .a.b{background:#ff0000} td.x:first-child{background:#0000ff}</style>\
+         <div><p class=\"b c a\">hit</p><p class=\"a\">miss</p></div><table><tr><td class=\"x\">hit</td><td class=\"x\">miss</td></tr></table>",
+    );
+    let raw = raw_pdf(&pdf);
+
+    assert_eq!(raw.matches("1 0 0 rg").count(), 1);
+    assert_eq!(raw.matches("0 0 1 rg").count(), 1);
+}

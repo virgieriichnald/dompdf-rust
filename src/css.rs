@@ -131,7 +131,7 @@ pub enum CounterSystem {
     Fixed,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CounterStyle {
     pub name: String,
     pub system: CounterSystem,
@@ -244,7 +244,7 @@ impl BorderSpec {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BoxShadow {
     pub color: [f32; 3],
     pub alpha: f32,
@@ -385,7 +385,7 @@ impl BorderSpec {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FontFace {
     pub family: String,
     pub src: String,
@@ -394,7 +394,7 @@ pub struct FontFace {
     pub italic: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PageRule {
     pub width: Option<f32>,
     pub height: Option<f32>,
@@ -440,7 +440,7 @@ impl PageRule {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PageRules {
     pub default: PageRule,
     pub first: PageRule,
@@ -510,7 +510,7 @@ impl Length {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Style {
     pub color: [f32; 3],
     pub color_alpha: f32,
@@ -885,7 +885,7 @@ impl Style {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Declaration {
     pub property: String,
     pub value: String,
@@ -991,6 +991,8 @@ pub struct Rule {
     /// Lowercase tag name the selector's subject must have, when the selector fixes one;
     /// lets matching skip rules for other tags without running the matcher.
     pub subject_tag: Option<String>,
+    /// A class the subject must have, same purpose as `subject_tag`.
+    pub subject_class: Option<String>,
     pub declarations: Vec<Declaration>,
     pub specificity: u32,
     pub order: usize,
@@ -1790,6 +1792,7 @@ pub fn parse_css(input: &str, order: &mut usize, media: &MediaContext, origin: u
                 rules.push(Rule {
                     selectors: vec![selector],
                     subject_tag: subject_tag(text),
+                    subject_class: subject_class(text),
                     declarations: declarations.clone(),
                     specificity: specificity(text),
                     order: *order,
@@ -2087,7 +2090,7 @@ pub fn parse_declarations_detailed(input: &str) -> Vec<Declaration> {
         .collect()
 }
 
-type CascadedDeclaration = (bool, u32, u32, usize, Declaration);
+type CascadedDeclaration<'a> = (bool, u32, u32, usize, std::borrow::Cow<'a, Declaration>);
 
 pub fn style_for(element: &ElementRef, parent: &Style, rules: &[Rule]) -> Style {
     let tag = element.value().name();
@@ -2096,12 +2099,12 @@ pub fn style_for(element: &ElementRef, parent: &Style, rules: &[Rule]) -> Style 
 
     if let Some(inline) = element.attr("style") {
         for declaration in parse_declarations_detailed(inline) {
-            declarations.push((declaration.important, 2u32, 0, 0, declaration));
+            declarations.push((declaration.important, 2u32, 0, 0, std::borrow::Cow::Owned(declaration)));
         }
     }
 
     for attribute in presentational_declarations(element) {
-        declarations.push((false, 1u32, 0, 0, attribute));
+        declarations.push((false, 1u32, 0, 0, std::borrow::Cow::Owned(attribute)));
     }
 
     apply_cascaded(&mut style, parent, declarations);
@@ -2124,34 +2127,56 @@ pub fn pseudo_style_for(
     style
 }
 
-fn collect_matching_declarations(
-    element: &ElementRef,
-    rules: &[Rule],
-    pseudo: PseudoElement,
-) -> Vec<CascadedDeclaration> {
-    let mut declarations = Vec::new();
+/// A class named in the selector's last compound. `None` whenever the text is not plain enough
+/// to be sure (functions, attributes, escapes, quotes): the matcher then decides alone.
+fn subject_class(selector: &str) -> Option<String> {
+    if selector.contains(['(', '[', '\\', '"', '\'']) {
+        return None;
+    }
+    let compound = selector.trim().rsplit([' ', '>', '+', '~', '\t', '\n', '\r', '\x0c']).next()?;
+    let (_, after) = compound.split_once('.')?;
+    let class = after.split(['.', '#', ':']).next()?;
+    (!class.is_empty()).then(|| class.to_string())
+}
+
+fn rule_applies(rule: &Rule, element: &ElementRef, tag: &str, pseudo: PseudoElement) -> bool {
+    rule.pseudo == pseudo
+        && rule.subject_tag.as_deref().is_none_or(|subject| subject.eq_ignore_ascii_case(tag))
+        && rule.subject_class.as_deref().is_none_or(|class| element.value().classes().any(|c| c == class))
+        && rule.selectors.iter().any(|selector| selector_matches(rule, selector, element))
+}
+
+/// `style_for(..).display` without building the whole style when nothing declares `display`;
+/// tables ask this of every descendant.
+pub fn display_for(element: &ElementRef, parent: &Style, rules: &[Rule]) -> Display {
     let tag = element.value().name();
-    for rule in rules
-        .iter()
-        .filter(|rule| rule.pseudo == pseudo)
-        .filter(|rule| {
-            rule.subject_tag
-                .as_deref()
-                .is_none_or(|subject| subject.eq_ignore_ascii_case(tag))
-        })
-        .filter(|rule| {
-            rule.selectors
-                .iter()
-                .any(|selector| selector_matches(rule, selector, element))
+    let sets_display = |declaration: &Declaration| declaration.property == "display";
+    if element.attr("style").is_some_and(|inline| inline.to_ascii_lowercase().contains("display"))
+        || presentational_declarations(element).iter().any(sets_display)
+        || rules.iter().any(|rule| {
+            rule.declarations.iter().any(sets_display) && rule_applies(rule, element, tag, PseudoElement::None)
         })
     {
+        return style_for(element, parent, rules).display;
+    }
+    style_for_tag(tag, parent).display
+}
+
+fn collect_matching_declarations<'a>(
+    element: &ElementRef,
+    rules: &'a [Rule],
+    pseudo: PseudoElement,
+) -> Vec<CascadedDeclaration<'a>> {
+    let mut declarations = Vec::new();
+    let tag = element.value().name();
+    for rule in rules.iter().filter(|rule| rule_applies(rule, element, tag, pseudo)) {
         for declaration in &rule.declarations {
             declarations.push((
                 declaration.important,
                 rule.origin,
                 rule.specificity,
                 rule.order,
-                declaration.clone(),
+                std::borrow::Cow::Borrowed(declaration),
             ));
         }
     }
@@ -2180,7 +2205,11 @@ fn apply_cascaded(style: &mut Style, parent: &Style, mut declarations: Vec<Casca
     let resolved = values
         .into_iter()
         .map(|mut declaration| {
-            declaration.value = resolve_value(&declaration.value, &variables, 0);
+            // resolve_value only rewrites var() and the like; leave plain values borrowed.
+            let value = resolve_value(&declaration.value, &variables, 0);
+            if value != declaration.value {
+                declaration.to_mut().value = value;
+            }
             declaration
         })
         .collect::<Vec<_>>();
@@ -2502,7 +2531,7 @@ pub fn apply_declarations(style: &mut Style, declarations: &[(String, String)], 
 
 fn apply_style_declarations(
     style: &mut Style,
-    declarations: &[Declaration],
+    declarations: &[impl std::borrow::Borrow<Declaration>],
     parent_size: f32,
     containing_width: f32,
     containing_height: f32,
@@ -2510,6 +2539,7 @@ fn apply_style_declarations(
     let mut line_height_value = None;
 
     for declaration in declarations {
+        let declaration: &Declaration = declaration.borrow();
         let (property, value) = (declaration.property.as_str(), declaration.value.as_str());
         match property {
             "color" => {

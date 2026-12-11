@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -15,7 +16,7 @@ use crate::css::{
     TextAlign, TextTransform, TransformOp, Unit, VerticalAlign, WhiteSpace, WordBreak,
     parse_counter_styles,
     parse_font_faces, parse_length, parse_page_rules, parse_styles, pseudo_style_for, px_scale,
-    style_for,
+    display_for, style_for,
 };
 use crate::{Options, PageTextLocation, ResourcePolicy, read_bytes};
 
@@ -4669,7 +4670,7 @@ struct PreparedCell {
     content_height: f32,
     column: usize,
     colspan: usize,
-    style: Style,
+    style: Rc<Style>,
     lines: Vec<Line>,
     // Collapsed top and left border widths, which dompdf adds before the cell text.
     collapsed_top: f32,
@@ -4690,11 +4691,11 @@ fn prepare_cell_style(
     border: Option<BorderSpec>,
     padding: [Length; 4],
     // Styles of cells and their rows/row groups by element address, so each is computed once per table.
-    cache: &mut HashMap<usize, Style>,
-) -> Style {
+    cache: &mut StyleCache,
+) -> Rc<Style> {
     let key = cell.element.value() as *const _ as usize;
     if let Some(cached) = cache.get(&key) {
-        return cached.clone();
+        return Rc::clone(cached);
     }
     // Cells inherit through their row and row group (tbody carries vertical-align: middle).
     let groups = cell
@@ -4703,19 +4704,18 @@ fn prepare_cell_style(
         .filter_map(ElementRef::wrap)
         .take_while(|ancestor| ancestor.value().name() != "table")
         .collect::<Vec<_>>();
-    let mut parent = style.clone();
+    let mut parent = None::<Rc<Style>>;
     for group in groups.iter().rev() {
         let group_key = group.value() as *const _ as usize;
-        parent = match cache.get(&group_key) {
-            Some(cached) => cached.clone(),
+        parent = Some(match cache.get(&group_key) {
+            Some(cached) => Rc::clone(cached),
             None => {
-                let group_style = style_for(group, &parent, rules);
-                cache.insert(group_key, group_style.clone());
-                group_style
+                let group_style = style_for(group, parent.as_deref().unwrap_or(style), rules);
+                cache.insert(group_key, group_style)
             }
-        };
+        });
     }
-    let mut cell_style = style_for(&cell.element, &parent, rules);
+    let mut cell_style = style_for(&cell.element, parent.as_deref().unwrap_or(style), rules);
     if cell_style.background.is_none() {
         cell_style.background = background;
     }
@@ -4734,8 +4734,37 @@ fn prepare_cell_style(
         cell_style.padding_bottom = padding[2];
         cell_style.padding_left = padding[3];
     }
-    cache.insert(key, cell_style.clone());
-    cell_style
+    cache.insert(key, cell_style)
+}
+
+/// Computed styles of a table's cells and row groups by element address, so each is computed once.
+/// Rows of one column mostly compute to the same style (about 0.9 KB each), so equal ones are shared.
+#[derive(Default)]
+struct StyleCache {
+    by_element: HashMap<usize, Rc<Style>>,
+    recent: VecDeque<Rc<Style>>,
+}
+
+impl StyleCache {
+    fn get(&self, key: &usize) -> Option<&Rc<Style>> {
+        self.by_element.get(key)
+    }
+
+    fn insert(&mut self, key: usize, style: Style) -> Rc<Style> {
+        let shared = match self.recent.iter().find(|known| ***known == style) {
+            Some(known) => Rc::clone(known),
+            None => {
+                if self.recent.len() == 64 {
+                    self.recent.pop_back();
+                }
+                let new = Rc::new(style);
+                self.recent.push_front(Rc::clone(&new));
+                new
+            }
+        };
+        self.by_element.insert(key, Rc::clone(&shared));
+        shared
+    }
 }
 
 fn emit_table_caption(caption: &ElementRef<'_>, style: &Style, collector: &mut Collector) {
@@ -4939,9 +4968,9 @@ fn layout_table<'a>(
         *displays
             .borrow_mut()
             .entry(element.value() as *const _ as usize)
-            .or_insert_with(|| style_for(element, style, rules).display)
+            .or_insert_with(|| display_for(element, style, rules))
     };
-    let mut cell_styles = HashMap::new();
+    let mut cell_styles = StyleCache::default();
     let rows = table
         .descendants()
         .filter_map(ElementRef::wrap)
@@ -5301,7 +5330,7 @@ fn layout_table<'a>(
 
             collector.suppress_breaks += 1;
             // Percent widths inside the cell (a nested `width:100%` table) are of the cell, not the page.
-            let mut cell_parent = cell_style.clone();
+            let mut cell_parent = (*cell_style).clone();
             cell_parent.containing_width = content_width;
             for child in cell.element.children() {
                 if let Some(child_element) = ElementRef::wrap(child) {

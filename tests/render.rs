@@ -1737,6 +1737,38 @@ fn repeats_table_header_across_pages() {
     let raw = String::from_utf8_lossy(&pdf);
 
     assert!(raw.matches("(Header)").count() >= 2);
+    // Every repeat sits at the top of its page, never at the bottom of the previous one.
+    let header_ys = raw
+        .match_indices("(Header) Tj")
+        .map(|(index, _)| text_matrices(&raw[..index]).last().unwrap().1)
+        .collect::<Vec<_>>();
+    assert!(header_ys.iter().all(|y| (y - header_ys[0]).abs() < 0.01), "{header_ys:?}");
+}
+
+#[test]
+fn collapsed_table_cells_match_dompdf_positions() {
+    // Positions measured from dompdf 3.x output for the same document.
+    let pdf = html2pdf_rs::render_html(
+        "<style>@page{margin:36pt} body{margin:0;font-family:'Times New Roman';font-size:9pt} \
+         p{margin:0 0 8pt 0} table{border-collapse:collapse;width:100%} \
+         th,td{border:1px solid #000;padding:4px 6px}</style><p>Sub</p>\
+         <table><thead><tr><th>No</th><th>Tanggal</th></tr></thead>\
+         <tbody><tr><td>1</td><td>02/02/2026</td></tr></tbody></table>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    let at = |text: &str| {
+        let index = raw.find(&format!("({text}) Tj")).unwrap();
+        *text_matrices(&raw[..index]).last().unwrap()
+    };
+    for (text, x, y) in [
+        ("No", 106.69, 774.89),
+        ("Tanggal", 357.7, 774.89),
+        ("1", 41.25, 757.45),
+        ("02/02/2026", 192.87, 757.45),
+    ] {
+        let (actual_x, actual_y) = at(text);
+        assert!((actual_x - x).abs() < 0.05 && (actual_y - y).abs() < 0.05, "{text}: {actual_x},{actual_y}");
+    }
 }
 
 #[test]
@@ -2557,9 +2589,23 @@ fn inset_shorthand_sets_all_offsets() {
 
 #[test]
 fn baseline_sits_0_95em_below_line_top_like_dompdf() {
-    // dompdf (measured): A4 top 787.89 minus 54pt margin, 12pt text baseline at 776.485.
-    let pdf = html2pdf_rs::render_html("<p style=\"margin:0;font-size:12pt\">Hg</p>");
+    // dompdf (measured, Times New Roman): A4 top 787.89 minus 54pt margin, 12pt baseline at 776.485.
+    let pdf = html2pdf_rs::render_html(
+        "<p style=\"margin:0;font-size:12pt;font-family:'Times New Roman'\">Hg</p>",
+    );
     let raw = String::from_utf8_lossy(&pdf);
     let (_, y) = *text_matrices(&raw).first().unwrap();
     assert!((y - 776.49).abs() < 0.1, "baseline was {y}");
+}
+
+#[test]
+fn centred_text_in_table_cell_stays_in_its_cell() {
+    // The first cell is about 40pt wide at the page's left margin; its centred text must
+    // stay inside it, not centre on the whole page width.
+    let pdf = html2pdf_rs::render_html(
+        "<table><tr><td style=\"text-align:center\">1</td><td>Wide column text here</td></tr></table>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    let (x, _) = *text_matrices(&raw).first().unwrap();
+    assert!(x > 36.0 && x < 80.0, "centred cell text at x {x}");
 }

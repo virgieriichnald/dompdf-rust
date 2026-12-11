@@ -193,7 +193,7 @@ impl Default for Options {
             encoding: "UTF-8".to_string(),
             media_type: "print".to_string(),
             font_dir: None,
-            font_height_ratio: 1.2,
+            font_height_ratio: 1.1,
             debug_layout: false,
             font_subsetting: true,
         }
@@ -343,7 +343,7 @@ impl Options {
     }
 
     /// Multiplier for the normal line height. dompdf defaults to 1.1; this crate
-    /// keeps 1.2 unless set.
+    /// keeps dompdf's 1.1 unless set.
     pub fn font_height_ratio(mut self, ratio: f32) -> Self {
         if ratio.is_finite() && ratio > 0.0 {
             self.font_height_ratio = ratio;

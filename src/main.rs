@@ -34,7 +34,7 @@ fn help() {
     println!("  --encoding NAME  Input encoding: UTF-8, ASCII, Windows-1252 (default: UTF-8)");
     println!("  --media-type NAME  CSS media type for @media rules (default: print)");
     println!("  --font-dir DIR  Load every .ttf/.otf/.woff/.woff2 file in DIR as a font");
-    println!("  --font-height-ratio N  Line height as a multiple of font size (default: 1.2)");
+    println!("  --font-height-ratio N  Font height ratio, dompdf fontHeightRatio (default: 1.1)");
     println!("  --debug-layout  Draw red boxes around each laid-out line");
     println!("  --no-font-subsetting  Embed full fonts instead of only the used glyphs");
     println!("  --help         Show this help");

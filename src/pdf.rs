@@ -1952,14 +1952,6 @@ fn build_content(
             }
         }
 
-        let max_size = line
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                InlineItem::Text(run) => Some(run.size),
-                InlineItem::Image(_) | InlineItem::Form(_) => None,
-            })
-            .fold(0.0f32, f32::max);
         // Raised runs (super) need room above the normal baseline, so the baseline moves
         // down by the largest raise in the line.
         let raised = line
@@ -1970,10 +1962,16 @@ fn build_content(
                 InlineItem::Image(_) | InlineItem::Form(_) => None,
             })
             .fold(0.0f32, f32::max);
-        // dompdf puts the baseline at 0.95em below the line's top edge.
-        // shortcut: measured for Helvetica only (0.95em matches dompdf to 0.1pt at 8-36pt);
-        // other families use their own ascent in dompdf, upgrade by reading font ascent.
-        let baseline = line_y + line.height - max_size * 0.95 - raised;
+        // dompdf: the baseline sits one font descent above the bottom of the line box.
+        let descent = line
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                InlineItem::Text(run) => Some(run.descent),
+                InlineItem::Image(_) | InlineItem::Form(_) => None,
+            })
+            .fold(0.0f32, f32::max);
+        let baseline = line_y + descent - raised;
         let mut cursor = x;
         let extra_per_space = if line.align == TextAlign::Justify {
             let gaps = line

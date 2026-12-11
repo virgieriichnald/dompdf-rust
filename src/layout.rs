@@ -378,6 +378,8 @@ pub struct Run {
     pub width: f32,
     /// Baseline shift from `vertical-align` in points (positive raises the text).
     pub rise: f32,
+    /// Baseline to bottom of the line box, in points.
+    pub descent: f32,
     pub visible: bool,
 }
 
@@ -1004,7 +1006,7 @@ impl Document {
             px_scale: px_scale(options.dpi),
             containing_width: (options.width - 2.0 * options.margin).max(1.0),
             containing_height: (options.height - 2.0 * options.margin).max(1.0),
-            line_height: options.font_height_ratio,
+            line_height: 1.2,
             ..Style::default()
         };
         let geometry = PageGeometry::uniform(options.width, options.height, options.margin);
@@ -1017,6 +1019,7 @@ impl Document {
             page_rules,
             counter_styles.clone(),
         );
+        collector.font_height_ratio = options.font_height_ratio;
         collector.pdf_a = options.pdf_a || options.pdf_ua;
         if collector.pdf_a {
             collector.load_pdf_a_fonts();
@@ -1472,6 +1475,8 @@ fn small_caps_pieces(word: &str, style: &Style) -> Vec<(String, Style)> {
 }
 
 struct Collector {
+    /// dompdf's fontHeightRatio; scales font height into line boxes and baselines.
+    font_height_ratio: f32,
     pages: Vec<Page>,
     /// `position: fixed` overlays with the index of the page they were laid out on.
     /// They are copied to every later page when the document is finished.
@@ -1541,6 +1546,7 @@ impl Collector {
                 geometry,
             }],
             fixed_overlays: Vec::new(),
+            font_height_ratio: 1.1,
             anchors: Vec::new(),
             bookmarks: Vec::new(),
             current: Vec::new(),
@@ -1817,7 +1823,7 @@ impl Collector {
         let line = Line {
             items: visual_order(std::mem::take(&mut self.current), self.block.rtl),
             width: self.width,
-            height: self.height.max(12.0),
+            height: self.height,
             space_before: self.pending_before,
             space_after: 0.0,
             top: 0.0,
@@ -2200,6 +2206,29 @@ impl Collector {
         }
     }
 
+    /// (ascent, descent) in em for the font `style` resolves to. Descent is negative.
+    fn font_vertical_metrics(&self, style: &Style) -> (f32, f32) {
+        match self.font_id(style) {
+            FontId::Builtin(kind) => builtin_vertical_metrics(kind),
+            FontId::Embedded(index) => {
+                let font = &self.fonts[index];
+                (font.ascent, font.descent)
+            }
+        }
+    }
+
+    /// dompdf line box height for text: line-height * fontHeightRatio * (ascent - descent) * size.
+    fn text_line_height(&self, style: &Style) -> f32 {
+        let (ascent, descent) = self.font_vertical_metrics(style);
+        style.line_height * self.font_height_ratio * (ascent - descent) * style.font_size
+    }
+
+    /// Distance from the baseline to the bottom of the line box, in points.
+    fn text_descent(&self, style: &Style) -> f32 {
+        let (_, descent) = self.font_vertical_metrics(style);
+        -descent * self.font_height_ratio * style.font_size
+    }
+
     fn text_width(&self, text: &str, style: &Style) -> f32 {
         let spacing = style.letter_spacing_pt();
         measure(text, style.font_size, self.font_id(style), &self.fonts)
@@ -2261,12 +2290,12 @@ impl Collector {
         let space_width = self.space_width(style);
         let wrap = style.white_space != WhiteSpace::Nowrap;
 
-        let line_height = style.font_size * style.line_height;
+        let line_height = self.text_line_height(style);
         for word in text.split_whitespace() {
             self.prepare_line(line_height);
             if word.contains(SOFT_HYPHEN) {
                 self.push_soft_hyphen_word(word, style, line_height, wrap, space_width);
-                self.height = self.height.max(style.font_size * style.line_height);
+                self.height = self.height.max(self.text_line_height(style));
                 continue;
             }
             let pieces = if style.small_caps {
@@ -2314,7 +2343,7 @@ impl Collector {
                     self.push_run(piece, piece_style, width);
                 }
             }
-            self.height = self.height.max(style.font_size * style.line_height);
+            self.height = self.height.max(self.text_line_height(style));
         }
     }
 
@@ -2417,7 +2446,7 @@ impl Collector {
     /// `white-space: pre-wrap`: spaces and newlines are kept, and lines wrap at word ends.
     fn push_text_pre_wrap(&mut self, text: &str, style: &Style) {
         let space_width = self.space_width(style);
-        let line_height = style.font_size * style.line_height;
+        let line_height = self.text_line_height(style);
         for (index, segment) in text.split('\n').enumerate() {
             if index > 0 {
                 self.flush_line();
@@ -2465,7 +2494,7 @@ impl Collector {
             }
         }
         self.push_pre_word(&word, style);
-        self.height = self.height.max(style.font_size * style.line_height);
+        self.height = self.height.max(self.text_line_height(style));
     }
 
     fn push_pre_word(&mut self, word: &str, style: &Style) {
@@ -2490,12 +2519,13 @@ impl Collector {
             spacing: style.letter_spacing_pt(),
             width,
             rise: style.baseline_shift,
+            descent: self.text_descent(style),
             visible: !style.visibility_hidden,
         }));
         // A raised or lowered run needs room, so the line grows by its rise.
         self.height = self
             .height
-            .max(style.font_size * style.line_height + style.baseline_shift.abs());
+            .max(self.text_line_height(style) + style.baseline_shift.abs());
         self.width += width;
     }
 
@@ -2584,7 +2614,7 @@ impl Collector {
             (None, None) => (natural_width, natural_height),
         };
 
-        let line_height = height.max(style.font_size * style.line_height);
+        let line_height = height.max(self.text_line_height(style));
         self.prepare_line(line_height);
         if !self.current.is_empty() && self.width + width > self.line_max_width {
             self.flush_line();
@@ -2602,11 +2632,11 @@ impl Collector {
         self.height = self
             .height
             .max(height)
-            .max(style.font_size * style.line_height);
+            .max(self.text_line_height(style));
     }
 
     fn push_form_item(&mut self, control: FormControl, width: f32, height: f32, style: &Style) {
-        let line_height = height.max(style.font_size * style.line_height);
+        let line_height = height.max(self.text_line_height(style));
         self.prepare_line(line_height);
         if !self.current.is_empty() && self.width + width > self.line_max_width {
             self.flush_line();
@@ -2622,7 +2652,7 @@ impl Collector {
         self.height = self
             .height
             .max(height)
-            .max(style.font_size * style.line_height);
+            .max(self.text_line_height(style));
     }
 
     /// Loads the bundled DejaVu Sans family the first time text asks for it, so
@@ -4509,6 +4539,9 @@ struct PreparedCell {
     colspan: usize,
     style: Style,
     lines: Vec<Line>,
+    // Collapsed top and left border widths, which dompdf adds before the cell text.
+    collapsed_top: f32,
+    collapsed_left: f32,
 }
 
 #[derive(Clone)]
@@ -4657,8 +4690,8 @@ fn emit_prepared_row(
 
         for line in &cell.lines {
             let mut line = line.clone();
-            line.top += top + padding_top + content_offset;
-            line.left += base + x + padding_left;
+            line.top += top + padding_top + cell.collapsed_top + content_offset;
+            line.left += base + x + padding_left + cell.collapsed_left;
             collector.push_line(line);
         }
     }
@@ -4828,6 +4861,10 @@ fn layout_table<'a>(
     }
 
     let mut desired = vec![0.0f32; column_count];
+    // Narrowest each column can be: its longest word plus padding (dompdf's min-width).
+    let mut minimum = vec![0.0f32; column_count];
+    // Half of the outer left and right collapsed borders, which dompdf keeps out of the columns.
+    let mut collapsed_outer = [0.0f32; 2];
     let mut measured = HashSet::new();
     for (row_index, row) in grid.iter().enumerate() {
         for (column_index, cell) in row.iter().enumerate() {
@@ -4855,14 +4892,27 @@ fn layout_table<'a>(
                         })
                 })
                 .unwrap_or_else(|| collector.text_width(text.trim(), &cell_style));
-            let padding = cell_style.padding_left_pt() + cell_style.padding_right_pt();
+            // Collapsed borders are shared, so each cell owns half of its left and right edge.
+            let border_share = if spacing == 0.0 && style.border_collapse == BorderCollapse::Collapse { 0.5 } else { 1.0 };
+            if let (Some(border), 0.5) = (&cell_style.border, border_share) {
+                if column_index == 0 {
+                    collapsed_outer[0] = collapsed_outer[0].max(border.side_width(3) / 2.0);
+                }
+                if column_index + cell.colspan >= column_count {
+                    collapsed_outer[1] = collapsed_outer[1].max(border.side_width(1) / 2.0);
+                }
+            }
+            let padding = cell_style.padding_left_pt() + cell_style.padding_right_pt()
+                + border_share * cell_style.border.as_ref().map_or(0.0, |b| b.side_width(1) + b.side_width(3));
             let needed = (natural + padding) / cell.colspan as f32;
-            for column in desired
-                .iter_mut()
-                .take((column_index + cell.colspan).min(column_count))
-                .skip(column_index)
-            {
-                *column = (*column).max(needed);
+            let longest_word = text
+                .split_whitespace()
+                .map(|word| collector.text_width(word, &cell_style))
+                .fold(0.0f32, f32::max);
+            let needed_min = (longest_word + padding) / cell.colspan as f32;
+            for column in column_index..(column_index + cell.colspan).min(column_count) {
+                desired[column] = desired[column].max(needed);
+                minimum[column] = minimum[column].max(needed_min);
             }
         }
     }
@@ -4874,7 +4924,11 @@ fn layout_table<'a>(
         }
     }
 
-    let available = (table_width - spacing * column_count.saturating_sub(1) as f32).max(1.0);
+    let available = (table_width
+        - spacing * column_count.saturating_sub(1) as f32
+        - collapsed_outer[0]
+        - collapsed_outer[1])
+        .max(1.0);
     let column_widths = if style.table_layout == TableLayout::Fixed {
         let mut widths = vec![0.0f32; column_count];
         for (column, cell) in grid.first().into_iter().flatten().flatten().enumerate() {
@@ -4917,8 +4971,18 @@ fn layout_table<'a>(
             .collect::<Vec<_>>()
     } else {
         let desired_total: f32 = desired.iter().sum();
+        let minimum_total: f32 = minimum.iter().sum();
         if desired_total <= 0.0 {
             vec![available / column_count as f32; column_count]
+        } else if available < desired_total && available > minimum_total {
+            // dompdf Table.php case 1: share the slack between min and max widths.
+            let increment = available - minimum_total;
+            let table_delta = desired_total - minimum_total;
+            desired
+                .iter()
+                .zip(&minimum)
+                .map(|(max, min)| min + increment * (max - min) / table_delta)
+                .collect::<Vec<_>>()
         } else {
             desired
                 .iter()
@@ -4981,7 +5045,12 @@ fn layout_table<'a>(
             let padding_top = cell_style.padding_top_pt();
             let padding_bottom = cell_style.padding_bottom_pt();
             let cell_width = cell_span_width(&column_widths, spacing, column_index, cell.colspan);
-            let content_width = (cell_width - padding_left - padding_right).max(1.0);
+            // A collapsed cell's content box loses half of its left and right borders.
+            let collapsed_sides = match (&cell_style.border, style.border_collapse) {
+                (Some(border), BorderCollapse::Collapse) => (border.side_width(1) + border.side_width(3)) / 2.0,
+                _ => 0.0,
+            };
+            let content_width = (cell_width - padding_left - padding_right - collapsed_sides).max(1.0);
 
             let saved_max = collector.max_width;
             let saved_page_height = collector.page_height;
@@ -4996,15 +5065,18 @@ fn layout_table<'a>(
             let saved_bookmarks = collector.bookmarks.len();
             let saved_break_stack = collector.break_stack.clone();
 
-            collector.max_width = content_width;
             collector.page_height = f32::MAX;
             collector.cursor = 0.0;
             // Cell lines are laid out from zero and moved to the cell box later, which
             // already includes the table's offset.
             let saved_offset_x = std::mem::replace(&mut collector.offset_x, 0.0);
             collector.new_page();
+            // new_page resets max_width to the page width, so the cell width is set after it.
+            collector.max_width = content_width;
             collector.align = cell_style.text_align;
             collector.pending_before = 0.0;
+            // The margin before the table belongs to the table, not to the cell text.
+            collector.pending_after = 0.0;
             collector.block = BlockStyle::default();
 
             collector.suppress_breaks += 1;
@@ -5052,15 +5124,21 @@ fn layout_table<'a>(
                 .iter()
                 .map(|line| line.space_before + line.height + line.space_after)
                 .sum::<f32>();
+            // dompdf places collapsed cell text one top border below the row top, and that border adds to the row height.
+            let (collapsed_top, collapsed_left) = match (&cell_style.border, style.border_collapse) {
+                (Some(border), BorderCollapse::Collapse) => (border.side_width(0), border.side_width(3)),
+                _ => (0.0, 0.0),
+            };
             prepared.height = prepared
                 .height
-                .max(content_height + padding_top + padding_bottom)
-                .max(12.0);
+                .max(content_height + padding_top + padding_bottom + collapsed_top);
             prepared.cells.push(PreparedCell {
                 column: column_index,
                 colspan: cell.colspan,
                 style: cell_style,
                 lines,
+                collapsed_top,
+                collapsed_left,
             });
         }
 
@@ -5069,9 +5147,11 @@ fn layout_table<'a>(
         if let Some(header) = &header_row
             && !is_header
             && !collector.page_is_empty()
-            && collector.cursor + space_before + prepared.height + header.height
-                > collector.page_height
+            && collector.cursor + space_before + prepared.height > collector.page_height
+            && collector.page_break_allowed()
         {
+            // The row moves to a new page; the header repeats at the top of that page.
+            collector.break_for_overflow();
             let header_top = collector.reserve(header.height, 0.0);
             emit_prepared_row(collector, header, header_top, &column_widths, spacing);
         }
@@ -5128,10 +5208,11 @@ fn layout_overlay<'a>(
     let saved_break_stack = collector.break_stack.clone();
 
     let content_width = collector.max_width.max(1.0);
-    collector.max_width = content_width;
     collector.page_height = f32::MAX;
     collector.cursor = 0.0;
     collector.new_page();
+    // new_page resets max_width to the page width, so the box width is set after it.
+    collector.max_width = content_width;
     collector.align = style.text_align;
     collector.pending_before = 0.0;
     collector.block = BlockStyle {
@@ -5465,4 +5546,49 @@ mod font_tests {
         assert!(font.glyphs.contains_key(&'Ж'));
         assert!(font.glyphs.contains_key(&'✓'));
     }
+}
+
+fn builtin_afm(kind: FontKind) -> &'static str {
+    match kind {
+        FontKind::HelveticaRegular => AFM_HELVETICA_REGULAR,
+        FontKind::HelveticaBold => AFM_HELVETICA_BOLD,
+        FontKind::HelveticaOblique => AFM_HELVETICA_OBLIQUE,
+        FontKind::HelveticaBoldOblique => AFM_HELVETICA_BOLD_OBLIQUE,
+        FontKind::TimesRegular => AFM_TIMES_REGULAR,
+        FontKind::TimesBold => AFM_TIMES_BOLD,
+        FontKind::TimesOblique => AFM_TIMES_OBLIQUE,
+        FontKind::TimesBoldOblique => AFM_TIMES_BOLD_OBLIQUE,
+        FontKind::CourierRegular => AFM_COURIER_REGULAR,
+        FontKind::CourierBold => AFM_COURIER_BOLD,
+        FontKind::CourierOblique => AFM_COURIER_OBLIQUE,
+        FontKind::CourierBoldOblique => AFM_COURIER_BOLD_OBLIQUE,
+        FontKind::Symbol => AFM_SYMBOL,
+        FontKind::ZapfDingbats => AFM_ZAPF_DINGBATS,
+    }
+}
+
+/// (ascent, descent) in em for a built-in font, from its AFM `Ascender` and `Descender`.
+fn builtin_vertical_metrics(kind: FontKind) -> (f32, f32) {
+    static TABLE: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        FontKind::all()
+            .iter()
+            .map(|kind| afm_vertical_metrics(builtin_afm(*kind)))
+            .collect()
+    });
+    let index = FontKind::all().iter().position(|k| *k == kind).unwrap_or(0);
+    table[index]
+}
+
+fn afm_vertical_metrics(afm: &str) -> (f32, f32) {
+    let mut ascender = 0.0;
+    let mut descender = 0.0;
+    for line in afm.lines() {
+        if let Some(value) = line.strip_prefix("Ascender ") {
+            ascender = value.trim().parse::<f32>().unwrap_or(0.0) / 1000.0;
+        } else if let Some(value) = line.strip_prefix("Descender ") {
+            descender = value.trim().parse::<f32>().unwrap_or(0.0) / 1000.0;
+        }
+    }
+    (ascender, descender)
 }

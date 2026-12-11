@@ -3215,3 +3215,14 @@ fn a_table_keeps_the_spacing_of_the_block_it_opens() {
 
     assert!(y(table) - y(&format!("<div style=\"margin-top:40px\">{table}</div>")) >= 29.0);
 }
+
+#[test]
+fn a_nested_table_taller_than_the_space_left_keeps_every_row() {
+    let rows = (0..30).map(|i| format!("<tr><td>baris{i}x</td></tr>")).collect::<String>();
+    let filler = "<p>isi</p>".repeat(25);
+    let raw = raw_pdf(&html2pdf_rs::render_html(&format!("{filler}<table><tr><td><table>{rows}</table></td></tr></table>")));
+
+    for i in 0..30 {
+        assert!(raw.contains(&format!("(baris{i}x)")), "row {i} lost");
+    }
+}

@@ -5323,7 +5323,23 @@ fn layout_table<'a>(
             if cell.colspan == 1 {
                 // `nowrap` text cannot break, so all of it is the narrowest the column can be.
                 let longest_word = if cell_style.white_space == WhiteSpace::Nowrap {
-                    collector.text_width(text.trim(), &cell_style)
+                    // Per `<br>` line, with the source's indentation collapsed.
+                    cell.element
+                        .descendants()
+                        .fold(vec![String::new()], |mut lines, node| {
+                            if let Some(text) = node.value().as_text() {
+                                lines.last_mut().expect("line").push_str(text);
+                            } else if node.value().as_element().is_some_and(|element| element.name() == "br") {
+                                lines.push(String::new());
+                            }
+                            lines
+                        })
+                        .iter()
+                        .map(|line| {
+                            let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+                            collector.text_width(&line, &cell_style)
+                        })
+                        .fold(0.0f32, f32::max)
                 } else {
                     text.split_whitespace()
                         .map(|word| collector.text_width(word, &cell_style))
@@ -5518,13 +5534,14 @@ fn layout_table<'a>(
             let saved_bookmarks = collector.bookmarks.len();
             let saved_break_stack = collector.break_stack.clone();
 
-            collector.page_height = f32::MAX;
             collector.cursor = 0.0;
             // Cell lines are laid out from zero and moved to the cell box later, which
             // already includes the table's offset.
             let saved_offset_x = std::mem::replace(&mut collector.offset_x, 0.0);
             collector.new_page();
-            // new_page resets max_width to the page width, so the cell width is set after it.
+            // new_page resets max_width and page_height to the page's, so both are set after it.
+            // A nested table must not paginate here: only one scratch page is taken back.
+            collector.page_height = f32::MAX;
             collector.max_width = content_width;
             collector.align = cell_style.text_align;
             collector.pending_before = 0.0;
@@ -5691,10 +5708,10 @@ fn layout_overlay<'a>(
     let saved_break_stack = collector.break_stack.clone();
 
     let content_width = collector.max_width.max(1.0);
-    collector.page_height = f32::MAX;
     collector.cursor = 0.0;
     collector.new_page();
     // new_page resets max_width to the page width, so the box width is set after it.
+    collector.page_height = f32::MAX;
     collector.max_width = content_width;
     collector.align = style.text_align;
     collector.pending_before = 0.0;

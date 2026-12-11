@@ -16,13 +16,14 @@ fn help() {
     println!("  --max-image-bytes N  Ignore images larger than N bytes");
     println!("  --remote       Allow remote CSS/font/image URLs");
     println!("  --allow-host HOST  Restrict remote URLs to this host (repeatable)");
-    println!("  --chroot DIR   Confine local resources to DIR");
+    println!("  --chroot DIR   Confine local resources to DIR (default: the input file's folder)");
     println!("  --page-text TEXT  Overlay text; supports {{PAGE_NUM}} and {{PAGE_COUNT}}");
     println!(
         "  --page-text-location POS  top-left|top-center|top-right|bottom-left|bottom-center|bottom-right"
     );
-    println!("  --encrypt PASSWORD  Encrypt output with RC4 40-bit standard security");
-    println!("  --aes-128       Use AES-128 encryption with --encrypt");
+    println!("  --encrypt PASSWORD  Encrypt output with AES-128");
+    println!("  --aes-128       Use AES-128 encryption with --encrypt (default)");
+    println!("  --rc4           Use legacy 40-bit RC4 with --encrypt (weak; dompdf's default)");
     println!("  --owner-password PASSWORD  Separate owner password");
     println!("  --pdf-a        Add basic PDF/A-1b output intent and XMP metadata");
     println!("  --pdf-ua       Mark output as tagged PDF/UA-1");
@@ -40,197 +41,84 @@ fn help() {
     println!("  --help         Show this help");
 }
 
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// The value after `flag`.
+fn value(args: &mut impl Iterator<Item = String>, flag: &str) -> io::Result<String> {
+    args.next()
+        .ok_or_else(|| invalid(format!("{flag} needs a value")))
+}
+
+/// The value after `flag`, parsed as a number.
+fn number<T: std::str::FromStr>(args: &mut impl Iterator<Item = String>, flag: &str) -> io::Result<T> {
+    let text = value(args, flag)?;
+    text.parse()
+        .map_err(|_| invalid(format!("{flag} needs a number, got: {text}")))
+}
+
 fn parse_args() -> io::Result<(Options, String, String)> {
     let mut options = Options::default();
     let mut positional = Vec::new();
     let mut args = std::env::args().skip(1);
 
     while let Some(arg) = args.next() {
-        match arg.as_str() {
+        let args = &mut args;
+        options = match arg.as_str() {
             "--help" | "-h" => {
                 help();
                 std::process::exit(0);
             }
-            "--landscape" => options = options.landscape(),
+            "--landscape" => options.landscape(),
             "--paper" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--paper needs a value")
-                })?;
-                let paper = Options::paper(&value).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("unknown paper: {value}"),
-                    )
-                })?;
+                let name = value(args, "--paper")?;
+                let paper =
+                    Options::paper(&name).ok_or_else(|| invalid(format!("unknown paper: {name}")))?;
                 // Only the size changes; options given earlier (and --landscape) stay.
                 let landscape = options.width > options.height;
                 (options.width, options.height) = (paper.width, paper.height);
-                if landscape {
-                    options = options.landscape();
-                }
+                if landscape { options.landscape() } else { options }
             }
-            "--margin" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--margin needs a value")
-                })?;
-                let margin = value.parse::<f32>().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid margin: {value}"),
-                    )
-                })?;
-                options = options.margin(margin);
-            }
-            "--font" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--font needs a value")
-                })?;
-                options = options.font(&value);
-            }
-            "--dpi" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--dpi needs a value")
-                })?;
-                let dpi = value.parse::<f32>().map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, format!("invalid dpi: {value}"))
-                })?;
-                options = options.dpi(dpi);
-            }
-            "--max-image-bytes" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "--max-image-bytes needs a value",
-                    )
-                })?;
-                let limit = value.parse::<usize>().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid image byte limit: {value}"),
-                    )
-                })?;
-                options = options.image_byte_limit(limit);
-            }
-            "--remote" => options = options.remote_resources(),
-            "--allow-host" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--allow-host needs a value")
-                })?;
-                options = options.allow_remote_host(&value);
-            }
-            "--chroot" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--chroot needs a value")
-                })?;
-                options = options.chroot(&value);
-            }
-            "--page-text" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--page-text needs a value")
-                })?;
-                options = options.page_text(&value);
-            }
+            "--margin" => options.margin(number(args, "--margin")?),
+            "--font" => options.font(&value(args, "--font")?),
+            "--dpi" => options.dpi(number(args, "--dpi")?),
+            "--max-image-bytes" => options.image_byte_limit(number(args, "--max-image-bytes")?),
+            "--remote" => options.remote_resources(),
+            "--allow-host" => options.allow_remote_host(&value(args, "--allow-host")?),
+            "--chroot" => options.chroot(&value(args, "--chroot")?),
+            "--page-text" => options.page_text(&value(args, "--page-text")?),
             "--page-text-location" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "--page-text-location needs a value",
-                    )
-                })?;
-                let location = html2pdf_rs::PageTextLocation::parse(&value).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid page text location: {value}"),
-                    )
-                })?;
-                options = options.page_text_location(location);
+                let text = value(args, "--page-text-location")?;
+                let location = html2pdf_rs::PageTextLocation::parse(&text)
+                    .ok_or_else(|| invalid(format!("invalid page text location: {text}")))?;
+                options.page_text_location(location)
             }
-            "--encrypt" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--encrypt needs a value")
-                })?;
-                options = options.encrypt(&value);
-            }
-            "--aes-128" => options = options.aes(),
-            "--owner-password" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "--owner-password needs a value",
-                    )
-                })?;
-                options = options.owner_password(&value);
-            }
-            "--pdf-a" => options = options.pdf_a(),
-            "--pdf-ua" => options = options.pdf_ua(),
-            "--title" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--title needs a value")
-                })?;
-                options = options.title(&value);
-            }
-            "--author" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--author needs a value")
-                })?;
-                options = options.author(&value);
-            }
-            "--subject" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--subject needs a value")
-                })?;
-                options = options.subject(&value);
-            }
-            "--keywords" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--keywords needs a value")
-                })?;
-                options = options.keywords(&value);
-            }
-            "--no-javascript" => options = options.no_javascript(),
-            "--media-type" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--media-type needs a value")
-                })?;
-                options = options.media_type(&value);
-            }
-            "--font-dir" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--font-dir needs a value")
-                })?;
-                options = options.font_dir(&value);
-            }
-            "--font-height-ratio" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "--font-height-ratio needs a value",
-                    )
-                })?;
-                let ratio: f32 = value.parse().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "--font-height-ratio must be a number",
-                    )
-                })?;
-                options = options.font_height_ratio(ratio);
-            }
-            "--debug-layout" => options = options.debug_layout(),
-            "--no-font-subsetting" => options = options.no_font_subsetting(),
-            "--encoding" => {
-                let value = args.next().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "--encoding needs a value")
-                })?;
-                options = options.encoding(&value);
-            }
+            "--encrypt" => options.encrypt(&value(args, "--encrypt")?),
+            "--aes-128" => options.aes(),
+            "--rc4" => options.rc4(),
+            "--owner-password" => options.owner_password(&value(args, "--owner-password")?),
+            "--pdf-a" => options.pdf_a(),
+            "--pdf-ua" => options.pdf_ua(),
+            "--title" => options.title(&value(args, "--title")?),
+            "--author" => options.author(&value(args, "--author")?),
+            "--subject" => options.subject(&value(args, "--subject")?),
+            "--keywords" => options.keywords(&value(args, "--keywords")?),
+            "--no-javascript" => options.no_javascript(),
+            "--media-type" => options.media_type(&value(args, "--media-type")?),
+            "--font-dir" => options.font_dir(&value(args, "--font-dir")?),
+            "--font-height-ratio" => options.font_height_ratio(number(args, "--font-height-ratio")?),
+            "--debug-layout" => options.debug_layout(),
+            "--no-font-subsetting" => options.no_font_subsetting(),
+            "--encoding" => options.encoding(&value(args, "--encoding")?),
             _ if arg.starts_with('-') && arg != "-" => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("unknown option: {arg}"),
-                ));
+                return Err(invalid(format!("unknown option: {arg}")));
             }
-            _ => positional.push(arg),
-        }
+            _ => {
+                positional.push(arg);
+                options
+            }
+        };
     }
 
     let input = positional

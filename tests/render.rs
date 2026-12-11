@@ -2701,3 +2701,41 @@ fn spanning_cell_widens_columns_like_dompdf() {
 
     assert!((x - 364.9).abs() < 0.1, "{x}");
 }
+
+#[test]
+fn encryption_defaults_to_aes_and_rc4_is_opt_in() {
+    let render = |options: html2pdf_rs::Options| {
+        let pdf = html2pdf_rs::render_html_with_options("<p>x</p>", std::path::Path::new("."), &options);
+        String::from_utf8_lossy(&pdf).into_owned()
+    };
+
+    assert!(render(html2pdf_rs::Options::default().encrypt("secret")).contains("/CFM /AESV2"));
+    assert!(render(html2pdf_rs::Options::default().encrypt("secret").rc4()).contains("/V 1 /R 2"));
+}
+
+#[test]
+fn local_files_outside_the_document_folder_need_a_chroot() {
+    let directory = std::env::temp_dir().join(format!("html2pdf-default-chroot-{}", std::process::id()));
+    let document = directory.join("doc");
+    std::fs::create_dir_all(&document).unwrap();
+    // A 3x2 PNG, told apart from the broken-image placeholder by its width.
+    let mut image = Vec::new();
+    image::RgbImage::new(3, 2)
+        .write_to(&mut std::io::Cursor::new(&mut image), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(document.join("inside.png"), &image).unwrap();
+    std::fs::write(directory.join("outside.png"), &image).unwrap();
+    let images = |options: &html2pdf_rs::Options, src: &str| {
+        let pdf = html2pdf_rs::render_html_with_options(&format!("<img src=\"{src}\">"), &document, options);
+        String::from_utf8_lossy(&pdf).matches("/Width 3").count()
+    };
+    let default = html2pdf_rs::Options::default();
+    let widened = html2pdf_rs::Options::default().chroot(&directory.to_string_lossy());
+
+    let inside = images(&default, "inside.png");
+    let outside = images(&default, "../outside.png");
+    let outside_widened = images(&widened, "../outside.png");
+    std::fs::remove_dir_all(&directory).unwrap();
+
+    assert_eq!((inside, outside, outside_widened), (1, 0, 1));
+}

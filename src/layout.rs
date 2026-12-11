@@ -949,6 +949,7 @@ impl Document {
     }
 
     pub fn from_html_with_options(html: &str, base: &Path, options: &Options) -> Self {
+        let document_folder = base.to_path_buf();
         let parsed = Html::parse_document(html);
         let base = resolve_base(&parsed, base);
         let mut metadata = parse_metadata(&parsed);
@@ -971,6 +972,10 @@ impl Document {
             metadata.keywords = Some(keywords.clone());
         }
         let mut options = options.clone();
+        // Like dompdf's chroot: local files stay inside the document's folder unless the caller widens it.
+        if options.resource.chroot.is_none() {
+            options.resource.chroot = Some(document_folder);
+        }
         let provisional_media = MediaContext {
             media_type: options.media_type.clone(),
             width: options.width * options.dpi / 72.0,

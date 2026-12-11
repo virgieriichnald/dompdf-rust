@@ -584,8 +584,10 @@ fn embeds_inline_svg() {
     );
     let raw = String::from_utf8_lossy(&pdf);
 
+    // Inline SVG is drawn as vector paths, not as the raster image XObject.
     assert!(raw.contains("/Subtype /Image"));
-    assert!(raw.contains("Im1 Do"));
+    assert!(!raw.contains("Im1 Do"));
+    assert!(raw.contains("\nf\n"));
 }
 
 #[test]
@@ -682,8 +684,19 @@ fn rejects_images_over_byte_limit() {
         &Options::default().image_byte_limit(png.len()),
     );
 
-    assert!(!String::from_utf8_lossy(&rejected).contains("/Subtype /Image"));
-    assert!(String::from_utf8_lossy(&accepted).contains("/Subtype /Image"));
+    // A rejected image is replaced by the broken-image placeholder, so the
+    // 2px source image never reaches the output.
+    let rejected = String::from_utf8_lossy(&rejected);
+    let accepted = String::from_utf8_lossy(&accepted);
+    let width_of = |raw: &str| {
+        raw.split("/Width ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .map(str::to_string)
+    };
+    assert!(rejected.contains("/Subtype /Image"));
+    assert_eq!(width_of(&accepted).as_deref(), Some("2"));
+    assert_ne!(width_of(&rejected).as_deref(), Some("2"));
 }
 
 #[test]
@@ -738,9 +751,10 @@ fn applies_html4_presentational_attributes() {
     let table_style = style_for(&table, &Style::default(), &[]);
     assert_eq!(table_style.background, Some([1.0, 0.0, 0.0]));
     assert!(table_style.border.is_some_and(|border| border.width == 1.0));
-    assert!((table_style.border_spacing - 6.0).abs() < 0.001);
-    assert!((table_style.padding_top_pt() - 4.0).abs() < 0.001);
-    assert!((table_style.width_pt().unwrap() - 200.0).abs() < 0.001);
+    // Bare HTML sizes are pixels: 6px = 4.5pt, 4px = 3pt, 200px = 150pt.
+    assert!((table_style.border_spacing - 4.5).abs() < 0.001);
+    assert!((table_style.padding_top_pt() - 3.0).abs() < 0.001);
+    assert!((table_style.width_pt().unwrap() - 150.0).abs() < 0.001);
 
     let cell = table
         .descendants()
@@ -764,8 +778,146 @@ fn applies_html4_presentational_attributes() {
     let image = image_document.root_element().first_element_child().unwrap();
     let image_style = style_for(&image, &Style::default(), &[]);
     assert_eq!(image_style.vertical_align, VerticalAlign::Top);
-    assert!((image_style.margin_left_pt() - 3.0).abs() < 0.001);
-    assert!((image_style.margin_top_pt() - 5.0).abs() < 0.001);
+    // hspace/vspace are pixels: 3px = 2.25pt, 5px = 3.75pt.
+    assert!((image_style.margin_left_pt() - 2.25).abs() < 0.001);
+    assert!((image_style.margin_top_pt() - 3.75).abs() < 0.001);
+}
+
+#[test]
+fn applies_quotes_to_generated_content() {
+    use html2pdf_rs::css::{Style, apply_declarations, parse_declarations};
+
+    let mut style = Style::default();
+    apply_declarations(
+        &mut style,
+        &parse_declarations("quotes:\"[\" \"]\" \"{\" \"}\""),
+        12.0,
+    );
+    assert_eq!(style.quotes[0], ("[".to_string(), "]".to_string()));
+    assert_eq!(style.quotes[1], ("{".to_string(), "}".to_string()));
+
+    let pdf = html2pdf_rs::render_html(
+        "<style>q{quotes:\"[\" \"]\"}q:before{content:open-quote}q:after{content:close-quote}</style>\
+         <q>Halo</q>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("["));
+    assert!(raw.contains("]"));
+}
+
+#[test]
+fn draws_box_shadow_behind_box() {
+    let plain = String::from_utf8_lossy(&html2pdf_rs::render_html(
+        "<style>div{width:60pt;height:20pt;background:#ffffff}</style><div>x</div>",
+    ))
+    .to_string();
+    let shadowed = String::from_utf8_lossy(&html2pdf_rs::render_html(
+        "<style>div{width:60pt;height:20pt;background:#ffffff;\
+         box-shadow:2pt 3pt 4pt rgba(0,0,0,0.5)}</style><div>x</div>",
+    ))
+    .to_string();
+    let plain_rects = pdf_rects(&plain);
+    let shadow_rects = pdf_rects(&shadowed);
+    assert!(shadow_rects.len() > plain_rects.len());
+    assert!(
+        shadow_rects
+            .iter()
+            .any(|rect| (rect[2] - 64.0).abs() < 0.2 && rect[3] > 14.5)
+    );
+}
+
+#[test]
+fn draws_text_shadow_behind_text() {
+    use html2pdf_rs::css::{Style, apply_declarations, parse_declarations};
+
+    let mut style = Style::default();
+    apply_declarations(
+        &mut style,
+        &parse_declarations("text-shadow:1pt 2pt 3pt red"),
+        12.0,
+    );
+    assert_eq!(style.text_shadow.len(), 1);
+    assert_eq!(style.text_shadow[0].offset_x, 1.0);
+    assert_eq!(style.text_shadow[0].offset_y, 2.0);
+    assert_eq!(style.text_shadow[0].blur, 3.0);
+
+    let plain = String::from_utf8_lossy(&html2pdf_rs::render_html(
+        "<p style=\"color:#000000\">Halo</p>",
+    ))
+    .to_string();
+    let shadowed = String::from_utf8_lossy(&html2pdf_rs::render_html(
+        "<p style=\"color:#000000;text-shadow:1pt 2pt red\">Halo</p>",
+    ))
+    .to_string();
+    assert!(shadowed.matches("Tj").count() > plain.matches("Tj").count());
+}
+
+#[test]
+fn applies_table_layout_and_caption_properties() {
+    use html2pdf_rs::css::{CaptionSide, EmptyCells, Style, TableLayout, style_for};
+    use scraper::{Element, Html};
+
+    let document = Html::parse_fragment(
+        "<table style=\"table-layout:fixed;caption-side:bottom;empty-cells:hide\">\
+         <caption>Judul</caption><tr><td></td></tr></table>",
+    );
+    let table = document.root_element().first_element_child().unwrap();
+    let table_style = style_for(&table, &Style::default(), &[]);
+    assert_eq!(table_style.table_layout, TableLayout::Fixed);
+    assert_eq!(table_style.caption_side, CaptionSide::Bottom);
+    assert_eq!(table_style.empty_cells, EmptyCells::Hide);
+
+    let caption = table
+        .descendants()
+        .filter_map(scraper::ElementRef::wrap)
+        .find(|element| element.value().name() == "caption")
+        .unwrap();
+    let caption_style = style_for(&caption, &table_style, &[]);
+    assert_eq!(caption_style.caption_side, CaptionSide::Bottom);
+
+    let pdf = html2pdf_rs::render_html(
+        "<table style=\"table-layout:fixed;width:200pt\"><tr>\
+         <td style=\"width:60pt\">A</td><td>B</td></tr></table>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    let positions = text_matrices(&raw);
+    assert!(positions.len() >= 2);
+    assert!((positions[1].0 - positions[0].0 - 60.0).abs() < 2.0);
+
+    let pdf = html2pdf_rs::render_html(
+        "<table><caption>Judul Tabel</caption><tr><td>A</td></tr></table>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("Judul"));
+    assert!(raw.contains("Tabel"));
+}
+
+#[test]
+fn applies_font_shorthand() {
+    use html2pdf_rs::css::{Style, apply_declarations, parse_declarations};
+
+    let mut style = Style::default();
+    apply_declarations(
+        &mut style,
+        &parse_declarations("font:italic bold 16px/1.5 \"Times New Roman\", serif"),
+        12.0,
+    );
+    assert!(style.bold);
+    assert!(style.italic);
+    assert_eq!(style.font_family, "Times New Roman");
+    assert!((style.font_size - 12.0).abs() < 0.001);
+    assert!((style.line_height - 1.5).abs() < 0.001);
+
+    let mut style = Style {
+        bold: true,
+        ..Style::default()
+    };
+    apply_declarations(&mut style, &parse_declarations("font:12pt Arial"), 12.0);
+    assert!(!style.bold);
+    assert!(!style.italic);
+    assert_eq!(style.font_family, "Arial");
+    assert!((style.font_size - 12.0).abs() < 0.001);
+    assert!((style.line_height - 1.2).abs() < 0.001);
 }
 
 #[test]
@@ -911,7 +1063,7 @@ fn preserves_preformatted_whitespace_and_letter_spacing() {
 
 #[test]
 fn embeds_bold_face_for_bold_text() {
-    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../lib/fonts");
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
     let pdf = html2pdf_rs::render_html_with_base(
         "<style>@font-face{font-family:F;src:url('DejaVuSans.ttf');}\
          @font-face{font-family:F;src:url('DejaVuSans-Bold.ttf');font-weight:bold;}\
@@ -925,7 +1077,7 @@ fn embeds_bold_face_for_bold_text() {
 
 #[test]
 fn embeds_ttf_font() {
-    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../lib/fonts");
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
     let pdf = html2pdf_rs::render_html_with_base(
         "<style>@font-face{font-family:DejaVu;src:url('DejaVuSans.ttf');}\
          p{font-family:DejaVu}</style><p>Halo Unicode</p>",
@@ -1039,7 +1191,7 @@ fn embeds_woff2_font() {
     use std::fs;
 
     let source =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../lib/fonts/DejaVuSans.ttf");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts/DejaVuSans.ttf");
     let ttf = fs::read(source).unwrap();
     let woff2 = make_test_woff2(&ttf);
     let directory = std::env::temp_dir().join(format!("html2pdf-rs-woff2-{}", std::process::id()));
@@ -1585,6 +1737,38 @@ fn repeats_table_header_across_pages() {
     let raw = String::from_utf8_lossy(&pdf);
 
     assert!(raw.matches("(Header)").count() >= 2);
+    // Every repeat sits at the top of its page, never at the bottom of the previous one.
+    let header_ys = raw
+        .match_indices("(Header) Tj")
+        .map(|(index, _)| text_matrices(&raw[..index]).last().unwrap().1)
+        .collect::<Vec<_>>();
+    assert!(header_ys.iter().all(|y| (y - header_ys[0]).abs() < 0.01), "{header_ys:?}");
+}
+
+#[test]
+fn collapsed_table_cells_match_dompdf_positions() {
+    // Positions measured from dompdf 3.x output for the same document.
+    let pdf = html2pdf_rs::render_html(
+        "<style>@page{margin:36pt} body{margin:0;font-family:'Times New Roman';font-size:9pt} \
+         p{margin:0 0 8pt 0} table{border-collapse:collapse;width:100%} \
+         th,td{border:1px solid #000;padding:4px 6px}</style><p>Sub</p>\
+         <table><thead><tr><th>No</th><th>Tanggal</th></tr></thead>\
+         <tbody><tr><td>1</td><td>02/02/2026</td></tr></tbody></table>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    let at = |text: &str| {
+        let index = raw.find(&format!("({text}) Tj")).unwrap();
+        *text_matrices(&raw[..index]).last().unwrap()
+    };
+    for (text, x, y) in [
+        ("No", 106.69, 774.89),
+        ("Tanggal", 357.7, 774.89),
+        ("1", 41.25, 757.45),
+        ("02/02/2026", 192.87, 757.45),
+    ] {
+        let (actual_x, actual_y) = at(text);
+        assert!((actual_x - x).abs() < 0.05 && (actual_y - y).abs() < 0.05, "{text}: {actual_x},{actual_y}");
+    }
 }
 
 #[test]
@@ -2014,7 +2198,7 @@ fn writes_tagged_pdf_structure() {
 fn embeds_woff_font() {
     use std::fs;
 
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../lib/fonts");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
     let woff = encode_woff1(&fs::read(source.join("DejaVuSans.ttf")).unwrap());
     let directory = std::env::temp_dir().join(format!("html2pdf-rs-woff-{}", std::process::id()));
     fs::create_dir_all(&directory).unwrap();
@@ -2103,4 +2287,455 @@ fn resolves_background_position_length_against_container_height() {
     let shifted = render_at("30pt");
 
     assert!((top - shifted - 30.0).abs() < 1.0);
+}
+
+#[test]
+fn visibility_hidden_hides_text_but_keeps_space() {
+    let pdf = html2pdf_rs::render_html(
+        "<p><span style=\"visibility:hidden\">Ghost</span> Shown</p>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(!raw.contains("(Ghost)"));
+    assert!(raw.contains("(Shown)"));
+}
+
+#[test]
+fn overflow_hidden_clips_content() {
+    let pdf = html2pdf_rs::render_html(
+        "<div style=\"width:100px;overflow:hidden\">Clipped text here</div>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains(" re"));
+    assert!(raw.contains("W\nn"));
+}
+
+#[test]
+fn rotate_transform_emits_rotation_matrix() {
+    let pdf = html2pdf_rs::render_html(
+        "<div style=\"transform:rotate(90deg)\">Turned</div>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains(" cm"));
+    assert!(raw.contains("-1 1 "));
+}
+
+#[test]
+fn vertical_align_sub_and_super_shift_baseline() {
+    use html2pdf_rs::css::{Style, VerticalAlign, style_for};
+    use scraper::{Html};
+
+    let document = Html::parse_fragment(
+        "<span style=\"vertical-align:sub\">a</span><span style=\"vertical-align:super\">b</span>",
+    );
+    let root = document.root_element();
+    let mut children = root.children().filter_map(scraper::ElementRef::wrap);
+    let sub = children.next().unwrap();
+    let sup = children.next().unwrap();
+    let sub_style = style_for(&sub, &Style::default(), &[]);
+    let sup_style = style_for(&sup, &Style::default(), &[]);
+    assert_eq!(sub_style.vertical_align, VerticalAlign::Sub);
+    assert_eq!(sup_style.vertical_align, VerticalAlign::Super);
+    assert!(sub_style.baseline_shift < 0.0);
+    assert!(sup_style.baseline_shift > 0.0);
+}
+
+#[test]
+fn soft_hyphen_breaks_long_word_with_hyphen() {
+    let pdf = html2pdf_rs::render_html(
+        "<div style=\"width:30px\">super&shy;kalifragilistik</div>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(!raw.contains("(superkalifragilistik)"));
+    assert!(raw.contains("(super-)"));
+    assert!(raw.contains("(kalifragilistik)"));
+}
+
+#[test]
+fn small_caps_uppercases_lowercase_letters() {
+    let pdf = html2pdf_rs::render_html(
+        "<p style=\"font-variant:small-caps\">hello</p>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(!raw.contains("(hello)"));
+    assert!(raw.contains("(ELLO)") || raw.contains("(HELLO)"));
+}
+
+#[test]
+fn media_type_option_selects_matching_media_rules() {
+    let html = "<style>@media screen{p{color:red}}</style><p>Teks</p>";
+    let base = std::path::Path::new(".");
+    let screen = html2pdf_rs::Options::default().media_type("screen");
+    let raw = String::from_utf8_lossy(&html2pdf_rs::render_html_with_options(html, base, &screen))
+        .into_owned();
+    assert!(raw.contains("1 0 0 rg"));
+
+    let print = html2pdf_rs::Options::default().media_type("print");
+    let raw = String::from_utf8_lossy(&html2pdf_rs::render_html_with_options(html, base, &print))
+        .into_owned();
+    assert!(!raw.contains("1 0 0 rg"));
+}
+
+#[test]
+fn font_subsetting_shrinks_embedded_truetype() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let html = "<style>@font-face{font-family:F;src:url('DejaVuSans.woff2');}\
+                p{font-family:F}</style><p>Hi</p>";
+    let subset = html2pdf_rs::render_html_with_options(
+        html,
+        &fixtures,
+        &html2pdf_rs::Options::default(),
+    );
+    let full = html2pdf_rs::render_html_with_options(
+        html,
+        &fixtures,
+        &html2pdf_rs::Options::default().no_font_subsetting(),
+    );
+    assert!(subset.len() < full.len());
+}
+
+#[test]
+fn debug_layout_draws_extra_boxes() {
+    let html = "<p>Box</p>";
+    let plain = html2pdf_rs::render_html(html);
+    let debug = html2pdf_rs::render_html_with_options(
+        html,
+        std::path::Path::new("."),
+        &html2pdf_rs::Options::default().debug_layout(),
+    );
+    assert_ne!(plain, debug);
+}
+
+#[test]
+fn pre_line_collapses_spaces_and_keeps_newlines() {
+    let pdf = html2pdf_rs::render_html("<p style=\"white-space:pre-line\">a    b\nc</p>");
+    let raw = String::from_utf8_lossy(&pdf);
+    assert_eq!(raw.matches("( ) Tj").count(), 1);
+    assert!(raw.contains("(c) Tj"));
+}
+
+#[test]
+fn pre_wrap_keeps_spaces() {
+    let pdf = html2pdf_rs::render_html("<p style=\"white-space:pre-wrap\">a    b</p>");
+    let raw = String::from_utf8_lossy(&pdf);
+    assert_eq!(raw.matches("( ) Tj").count(), 4);
+}
+
+#[test]
+fn currentcolor_border_uses_text_colour() {
+    let pdf = html2pdf_rs::render_html(
+        "<p style=\"color:red;border:1px solid currentcolor\">X</p>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.matches("1 0 0 rg").count() >= 2);
+}
+
+#[test]
+fn per_side_border_colours_are_drawn() {
+    let pdf = html2pdf_rs::render_html(
+        "<div style=\"border-width:1px;border-style:solid;border-top-color:red;border-bottom-color:blue\">X</div>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("1 0 0 rg"));
+    assert!(raw.contains("0 0 1 rg"));
+}
+
+#[test]
+fn border_width_and_colour_accept_one_to_four_values() {
+    use html2pdf_rs::css::{Style, style_for};
+    use scraper::{Element, Html};
+
+    let document = Html::parse_fragment(
+        "<div style=\"border-style:solid;border-width:1px 5px;border-color:red blue\">X</div>",
+    );
+    let element = document.root_element().first_element_child().unwrap();
+    let border = style_for(&element, &Style::default(), &[]).border.unwrap();
+    assert!((border.side_width(0) - 0.75).abs() < 0.001);
+    assert!((border.side_width(1) - 3.75).abs() < 0.001);
+    assert_eq!(border.side_color(0), [1.0, 0.0, 0.0]);
+    assert_eq!(border.side_color(1), [0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn bordered_block_draws_top_and_bottom_once() {
+    let pdf = html2pdf_rs::render_html(
+        "<div style=\"width:60px;border:2px solid red\">lorem ipsum dolor sit amet consectetur</div>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    // One rect per line for each side edge, plus one top and one bottom for the block.
+    let mut ys: Vec<i64> = text_matrices(&raw).iter().map(|(_, y)| (*y * 10.0) as i64).collect();
+    ys.sort();
+    ys.dedup();
+    let lines = ys.len();
+    assert!(lines > 1, "text should wrap");
+    assert_eq!(pdf_rects(&raw).len(), 2 * lines + 2);
+}
+
+#[test]
+fn decimal_leading_zero_pads_markers() {
+    let pdf = html2pdf_rs::render_html(
+        "<ol style=\"list-style-type:decimal-leading-zero\"><li>a</li></ol>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("(01"));
+}
+
+#[test]
+fn greek_markers_use_greek_letters() {
+    let pdf = html2pdf_rs::render_html(
+        "<ol style=\"list-style-type:lower-greek;font-family:'DejaVu Sans'\"><li>a</li></ol>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("/FontFile2"));
+    assert!(!raw.contains("(1"));
+}
+
+#[test]
+fn dejavu_sans_renders_unicode_without_a_font_file() {
+    let pdf = html2pdf_rs::render_html("<p style=\"font-family:'DejaVu Sans'\">שלום</p>");
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("/FontFile2"));
+    assert!(!raw.contains("(????)"));
+}
+
+#[test]
+fn table_honours_left_margin() {
+    let plain = html2pdf_rs::render_html("<table><tr><td>X</td></tr></table>");
+    let shifted = html2pdf_rs::render_html(
+        "<table style=\"margin-left:50px\"><tr><td>X</td></tr></table>",
+    );
+    let plain_x = text_matrices(&String::from_utf8_lossy(&plain)).last().unwrap().0;
+    let shifted_x = text_matrices(&String::from_utf8_lossy(&shifted)).last().unwrap().0;
+    // 50px is 37.5pt; the margin must be applied once, not twice.
+    assert!((shifted_x - plain_x - 37.5).abs() < 0.1, "shift was {}", shifted_x - plain_x);
+}
+
+#[test]
+fn superscript_grows_its_line() {
+    let plain = html2pdf_rs::render_html("<p>x</p><p>z</p>");
+    let raised = html2pdf_rs::render_html("<p>x<sup>y</sup></p><p>z</p>");
+    let plain_y = text_matrices(&String::from_utf8_lossy(&plain)).last().unwrap().1;
+    let raised_y = text_matrices(&String::from_utf8_lossy(&raised)).last().unwrap().1;
+    assert!(raised_y < plain_y - 1.0, "plain {plain_y}, raised {raised_y}");
+}
+
+#[test]
+fn fixed_elements_repeat_on_every_page() {
+    let body = "<p>line</p>".repeat(120);
+    let pdf = html2pdf_rs::render_html(&format!(
+        "<div style=\"position:fixed;top:0;left:0\">F</div>{body}"
+    ));
+    let raw = String::from_utf8_lossy(&pdf);
+    let pages = page_count(&raw);
+    assert!(pages >= 2, "pages {pages}");
+    assert_eq!(raw.matches("(F) Tj").count(), pages);
+}
+
+#[test]
+fn no_open_quote_emits_nothing() {
+    let pdf = html2pdf_rs::render_html(
+        "<style>p::before{content:no-open-quote \"A\"}</style><p>B</p>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("(A) Tj"));
+    assert!(!raw.contains("no-open"));
+}
+
+#[test]
+fn no_close_quote_emits_nothing() {
+    let pdf = html2pdf_rs::render_html(
+        "<style>p::after{content:\"A\" no-close-quote}</style><p>B</p>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("(A) Tj"));
+    assert!(!raw.contains("no-close"));
+}
+
+#[test]
+fn per_corner_radius_draws_curves() {
+    let plain = html2pdf_rs::render_html(
+        "<div style=\"border:1px solid red;width:100px\">X</div>",
+    );
+    let rounded = html2pdf_rs::render_html(
+        "<div style=\"border:1px solid red;width:100px;border-top-left-radius:10px\">X</div>",
+    );
+    let plain = String::from_utf8_lossy(&plain).matches(" c\n").count();
+    let rounded_raw = String::from_utf8_lossy(&rounded).to_string();
+    let rounded_count = rounded_raw.matches(" c\n").count();
+    assert!(rounded_count > plain, "plain {plain}, rounded {rounded_count}");
+    // The rounded path starts at (left + radius, top). Only the top-left corner is
+    // rounded, so a curve must end on that same top edge at that same x.
+    let start = rounded_raw.lines().find(|line| line.ends_with(" m")).unwrap();
+    let mut parts = start.split_whitespace();
+    let (x, y) = (parts.next().unwrap(), parts.next().unwrap());
+    assert!(
+        rounded_raw.lines().any(|line| line.ends_with(&format!(" {x} {y} c"))),
+        "no curve at the top-left corner"
+    );
+}
+
+#[test]
+fn inset_shorthand_sets_all_offsets() {
+    use html2pdf_rs::css::{Style, style_for};
+    use scraper::{Element, Html};
+
+    let document = Html::parse_fragment("<div style=\"position:absolute;inset:10px 20px\">X</div>");
+    let element = document.root_element().first_element_child().unwrap();
+    let style = style_for(&element, &Style::default(), &[]);
+    assert!(style.offset_top.is_some() && style.offset_bottom.is_some());
+    assert!(style.offset_left.is_some() && style.offset_right.is_some());
+    assert_eq!(format!("{:?}", style.offset_top), format!("{:?}", style.offset_bottom));
+    assert_eq!(format!("{:?}", style.offset_left), format!("{:?}", style.offset_right));
+}
+
+#[test]
+fn baseline_sits_0_95em_below_line_top_like_dompdf() {
+    // dompdf (measured, Times New Roman): A4 top 787.89 minus 54pt margin, 12pt baseline at 776.485.
+    let pdf = html2pdf_rs::render_html(
+        "<p style=\"margin:0;font-size:12pt;font-family:'Times New Roman'\">Hg</p>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    let (_, y) = *text_matrices(&raw).first().unwrap();
+    assert!((y - 776.49).abs() < 0.1, "baseline was {y}");
+}
+
+#[test]
+fn centred_text_in_table_cell_stays_in_its_cell() {
+    // The first cell is about 40pt wide at the page's left margin; its centred text must
+    // stay inside it, not centre on the whole page width.
+    let pdf = html2pdf_rs::render_html(
+        "<table><tr><td style=\"text-align:center\">1</td><td>Wide column text here</td></tr></table>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    let (x, _) = *text_matrices(&raw).first().unwrap();
+    assert!(x > 36.0 && x < 80.0, "centred cell text at x {x}");
+}
+
+#[test]
+fn deep_nesting_renders_without_stack_overflow() {
+    let depth = 5000;
+    let html = format!("{}deepest{}", "<div>".repeat(depth), "</div>".repeat(depth));
+    let raw = String::from_utf8_lossy(&html2pdf_rs::render_html(&html)).into_owned();
+
+    assert!(raw.contains("(deepest)"));
+}
+
+#[test]
+fn self_importing_stylesheet_does_not_loop() {
+    let dir = std::env::temp_dir().join(format!("html2pdf-import-loop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("loop.css"), "@import \"loop.css\"; p { color: red }").unwrap();
+    let pdf = html2pdf_rs::render_html_with_base(
+        "<link rel=\"stylesheet\" href=\"loop.css\"><p>Looped</p>",
+        &dir,
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+
+    assert!(raw.contains("(Looped)"));
+    assert!(raw.contains("1 0 0 rg"));
+}
+
+#[test]
+fn colspan_and_rowspan_add_columns_instead_of_dropping_cells() {
+    let pdf = html2pdf_rs::render_html(
+        "<table><tr><td colspan=\"2\">AAA</td><td>BBB</td></tr><tr><td>a</td><td>b</td></tr></table>\
+         <table><tr><td rowspan=\"2\">A</td><td>B</td></tr><tr><td>C</td><td>DDD</td></tr></table>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+
+    assert!(raw.contains("(BBB)"));
+    assert!(raw.contains("(DDD)"));
+}
+
+#[test]
+fn cli_paper_keeps_earlier_options() {
+    let dir = std::env::temp_dir().join(format!("html2pdf-cli-paper-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.html");
+    let output = dir.join("out.pdf");
+    std::fs::write(&input, "<p>x</p>").unwrap();
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_html2pdf-rs"))
+        .args(["--encrypt", "secret", "--landscape", "--paper", "letter"])
+        .arg(&input)
+        .arg(&output)
+        .status()
+        .unwrap();
+    let raw = String::from_utf8_lossy(&std::fs::read(&output).unwrap()).into_owned();
+
+    assert!(status.success());
+    assert!(raw.contains("/Encrypt"));
+    assert!(raw.contains("/MediaBox [0 0 792 612]"));
+}
+
+#[test]
+fn rowspan_cell_is_drawn_once_and_centred_like_dompdf() {
+    // Positions measured from dompdf 3.x output for the same document.
+    let pdf = html2pdf_rs::render_html(
+        "<style>@page{margin:36pt} body{margin:0;font-family:'Times New Roman';font-size:10pt} \
+         table{border-collapse:collapse;width:100%} td{border:1px solid #000;padding:3px}</style>\
+         <table><tr><td rowspan=\"2\">RA</td><td>RB</td></tr><tr><td>RC</td><td>RD</td></tr></table>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    let at = |text: &str| {
+        let index = raw.find(&format!("({text}) Tj")).unwrap();
+        *text_matrices(&raw[..index]).last().unwrap()
+    };
+
+    assert_eq!(raw.matches("(RA) Tj").count(), 1);
+    for (text, x, y) in [("RA", 39.0, 784.8), ("RB", 214.9, 793.4), ("RD", 385.7, 776.3)] {
+        let (actual_x, actual_y) = at(text);
+        assert!((actual_x - x).abs() < 0.1 && (actual_y - y).abs() < 0.1, "{text}: {actual_x},{actual_y}");
+    }
+}
+
+#[test]
+fn spanning_cell_widens_columns_like_dompdf() {
+    let pdf = html2pdf_rs::render_html(
+        "<style>@page{margin:36pt} body{margin:0;font-family:'Times New Roman';font-size:10pt} \
+         table{border-collapse:collapse;width:100%} td{border:1px solid #000;padding:3px}</style>\
+         <table><tr><td>No</td><td>Nama</td><td>Ket</td></tr>\
+         <tr><td>1</td><td colspan=\"2\">Gabungan dua kolom</td></tr></table>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    let index = raw.find("(Ket) Tj").unwrap();
+    let (x, _) = *text_matrices(&raw[..index]).last().unwrap();
+
+    assert!((x - 364.9).abs() < 0.1, "{x}");
+}
+
+#[test]
+fn encryption_defaults_to_aes_and_rc4_is_opt_in() {
+    let render = |options: html2pdf_rs::Options| {
+        let pdf = html2pdf_rs::render_html_with_options("<p>x</p>", std::path::Path::new("."), &options);
+        String::from_utf8_lossy(&pdf).into_owned()
+    };
+
+    assert!(render(html2pdf_rs::Options::default().encrypt("secret")).contains("/CFM /AESV2"));
+    assert!(render(html2pdf_rs::Options::default().encrypt("secret").rc4()).contains("/V 1 /R 2"));
+}
+
+#[test]
+fn local_files_outside_the_document_folder_need_a_chroot() {
+    let directory = std::env::temp_dir().join(format!("html2pdf-default-chroot-{}", std::process::id()));
+    let document = directory.join("doc");
+    std::fs::create_dir_all(&document).unwrap();
+    // A 3x2 PNG, told apart from the broken-image placeholder by its width.
+    let mut image = Vec::new();
+    image::RgbImage::new(3, 2)
+        .write_to(&mut std::io::Cursor::new(&mut image), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(document.join("inside.png"), &image).unwrap();
+    std::fs::write(directory.join("outside.png"), &image).unwrap();
+    let images = |options: &html2pdf_rs::Options, src: &str| {
+        let pdf = html2pdf_rs::render_html_with_options(&format!("<img src=\"{src}\">"), &document, options);
+        String::from_utf8_lossy(&pdf).matches("/Width 3").count()
+    };
+    let default = html2pdf_rs::Options::default();
+    let widened = html2pdf_rs::Options::default().chroot(&directory.to_string_lossy());
+
+    let inside = images(&default, "inside.png");
+    let outside = images(&default, "../outside.png");
+    let outside_widened = images(&widened, "../outside.png");
+    std::fs::remove_dir_all(&directory).unwrap();
+
+    assert_eq!((inside, outside, outside_widened), (1, 0, 1));
 }

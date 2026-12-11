@@ -105,13 +105,7 @@ pub fn read_bytes(src: &str, base: &Path, policy: &ResourcePolicy) -> Option<Vec
     }
 
     if is_remote(src) {
-        if !policy.allows_remote_url(src) {
-            return None;
-        }
-        let response = ureq::get(src).call().ok()?;
-        let mut bytes = Vec::new();
-        response.into_reader().read_to_end(&mut bytes).ok()?;
-        return Some(bytes);
+        return fetch_remote(src, policy);
     }
 
     let path = base.join(src);
@@ -123,6 +117,56 @@ pub fn read_bytes(src: &str, base: &Path, policy: &ResourcePolicy) -> Option<Vec
         }
     }
     std::fs::read(path).ok()
+}
+
+/// Largest remote resource that is downloaded; bigger ones are dropped.
+const MAX_REMOTE_BYTES: u64 = 64 << 20;
+
+fn fetch_remote(src: &str, policy: &ResourcePolicy) -> Option<Vec<u8>> {
+    // Redirects are followed by hand so every hop passes the host allowlist.
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(std::time::Duration::from_secs(30))
+        .build();
+    let mut url = src.to_string();
+    for _ in 0..=5 {
+        if !policy.allows_remote_url(&url) {
+            return None;
+        }
+        let response = agent.get(&url).call().ok()?;
+        if (300..400).contains(&response.status()) {
+            url = resolve_url(&url, response.header("location")?)?;
+            continue;
+        }
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .take(MAX_REMOTE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        return (bytes.len() as u64 <= MAX_REMOTE_BYTES).then_some(bytes);
+    }
+    None
+}
+
+/// Resolves a redirect `location` against the URL that returned it.
+fn resolve_url(current: &str, location: &str) -> Option<String> {
+    if is_remote(location) {
+        return Some(location.to_string());
+    }
+    let (scheme, rest) = current.split_once("://")?;
+    if let Some(target) = location.strip_prefix("//") {
+        return Some(format!("{scheme}://{target}"));
+    }
+    if location.starts_with('/') {
+        let authority = rest.split(['/', '?', '#']).next()?;
+        return Some(format!("{scheme}://{authority}{location}"));
+    }
+    let path = rest.split(['?', '#']).next()?;
+    Some(match path.rfind('/') {
+        Some(slash) => format!("{scheme}://{}{location}", &path[..=slash]),
+        None => format!("{scheme}://{path}/{location}"),
+    })
 }
 
 pub fn read_text(src: &str, base: &Path, policy: &ResourcePolicy) -> Option<String> {
@@ -161,6 +205,11 @@ pub struct Options {
     pub keywords: Option<String>,
     pub no_javascript: bool,
     pub encoding: String,
+    pub media_type: String,
+    pub font_dir: Option<String>,
+    pub font_height_ratio: f32,
+    pub debug_layout: bool,
+    pub font_subsetting: bool,
 }
 
 impl Default for Options {
@@ -177,7 +226,7 @@ impl Default for Options {
             page_text_location: PageTextLocation::BottomCenter,
             user_password: None,
             owner_password: None,
-            aes_encrypt: false,
+            aes_encrypt: true,
             pdf_a: false,
             pdf_ua: false,
             title: None,
@@ -186,6 +235,11 @@ impl Default for Options {
             keywords: None,
             no_javascript: false,
             encoding: "UTF-8".to_string(),
+            media_type: "print".to_string(),
+            font_dir: None,
+            font_height_ratio: 1.1,
+            debug_layout: false,
+            font_subsetting: true,
         }
     }
 }
@@ -237,6 +291,7 @@ impl Options {
         self
     }
 
+    /// Confines local files to `path`. Without it, rendering confines them to the document's folder.
     pub fn chroot(mut self, path: &str) -> Self {
         self.resource = self.resource.chroot(path);
         self
@@ -268,8 +323,15 @@ impl Options {
         self
     }
 
+    /// AES-128 encryption; the default.
     pub fn aes(mut self) -> Self {
         self.aes_encrypt = true;
+        self
+    }
+
+    /// Legacy 40-bit RC4 encryption (dompdf's default). It can be brute-forced; prefer AES.
+    pub fn rc4(mut self) -> Self {
+        self.aes_encrypt = false;
         self
     }
 
@@ -314,6 +376,44 @@ impl Options {
         }
         self
     }
+
+    /// Media type used for `@media` rules and `@import` conditions. The default is
+    /// `print`; dompdf defaults to `screen` instead.
+    pub fn media_type(mut self, media_type: &str) -> Self {
+        if !media_type.trim().is_empty() {
+            self.media_type = media_type.trim().to_ascii_lowercase();
+        }
+        self
+    }
+
+    /// Directory of TrueType/OpenType/WOFF fonts registered by their family name.
+    pub fn font_dir(mut self, dir: &str) -> Self {
+        if !dir.trim().is_empty() {
+            self.font_dir = Some(dir.trim().to_string());
+        }
+        self
+    }
+
+    /// Multiplier for the normal line height. dompdf defaults to 1.1; this crate
+    /// keeps dompdf's 1.1 unless set.
+    pub fn font_height_ratio(mut self, ratio: f32) -> Self {
+        if ratio.is_finite() && ratio > 0.0 {
+            self.font_height_ratio = ratio;
+        }
+        self
+    }
+
+    /// Outlines lines and their boxes in red over the rendered content.
+    pub fn debug_layout(mut self) -> Self {
+        self.debug_layout = true;
+        self
+    }
+
+    /// Embeds only the glyphs that are used (the default). Use this to embed whole fonts.
+    pub fn no_font_subsetting(mut self) -> Self {
+        self.font_subsetting = false;
+        self
+    }
 }
 
 pub fn render_html(html: &str) -> Vec<u8> {
@@ -325,8 +425,18 @@ pub fn render_html_with_base(html: &str, base: &Path) -> Vec<u8> {
 }
 
 pub fn render_html_with_options(html: &str, base: &Path, options: &Options) -> Vec<u8> {
-    let document = layout::Document::from_html_with_options(html, base, options);
-    pdf::write_pdf(&document)
+    // Layout recurses per nested element; a large stack keeps deep (capped) HTML from overflowing.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn_scoped(scope, || {
+                let document = layout::Document::from_html_with_options(html, base, options);
+                pdf::write_pdf(&document)
+            })
+            .expect("spawn render thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 
 pub(crate) const CP1252_HIGH: [char; 32] = [
@@ -372,4 +482,78 @@ pub fn decode_html_bytes(bytes: &[u8], encoding: &str) -> String {
 pub fn render_html_bytes_with_options(bytes: &[u8], base: &Path, options: &Options) -> Vec<u8> {
     let html = decode_html_bytes(bytes, &options.encoding);
     render_html_with_options(&html, base, options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_host_ignores_user_info_port_and_path() {
+        assert_eq!(remote_host("https://CDN.ok.com/a.png").as_deref(), Some("cdn.ok.com"));
+        assert_eq!(remote_host("http://evil.com@cdn.ok.com:8080/x").as_deref(), Some("cdn.ok.com"));
+        assert_eq!(remote_host("https://cdn.ok.com?x=@evil.com").as_deref(), Some("cdn.ok.com"));
+        assert_eq!(remote_host("https:///nohost"), None);
+    }
+
+    #[test]
+    fn allowlist_matches_host_and_subdomains_only() {
+        let policy = ResourcePolicy::default().remote_enabled().allow_remote_host("ok.com");
+        assert!(policy.allows_remote_url("https://ok.com/a"));
+        assert!(policy.allows_remote_url("https://cdn.ok.com/a"));
+        assert!(!policy.allows_remote_url("https://notok.com/a"));
+        assert!(!policy.allows_remote_url("https://ok.com.evil.com/a"));
+        assert!(!policy.allows_remote_url("https://ok.com@evil.com/a"));
+        assert!(!ResourcePolicy::default().allows_remote_url("https://ok.com/a"));
+    }
+
+    #[test]
+    fn redirect_locations_resolve_against_the_current_url() {
+        let current = "https://ok.com/img/a.png?x=1/2";
+        assert_eq!(resolve_url(current, "https://other.com/b").as_deref(), Some("https://other.com/b"));
+        assert_eq!(resolve_url(current, "//other.com/b").as_deref(), Some("https://other.com/b"));
+        assert_eq!(resolve_url(current, "/b.png").as_deref(), Some("https://ok.com/b.png"));
+        assert_eq!(resolve_url(current, "b.png").as_deref(), Some("https://ok.com/img/b.png"));
+        assert_eq!(resolve_url("https://ok.com", "b.png").as_deref(), Some("https://ok.com/b.png"));
+    }
+
+    #[test]
+    fn redirects_are_followed_only_inside_the_allowlist() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 1024];
+                let read = std::io::Read::read(&mut stream, &mut request).unwrap();
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let response = if request.starts_with("GET /ok ") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_string()
+                } else if request.starts_with("GET /inside ") {
+                    "HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\n\r\n".to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/ok\r\nContent-Length: 0\r\n\r\n"
+                    )
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let policy = ResourcePolicy::default().remote_enabled().allow_remote_host("127.0.0.1");
+        let fetch = |path: &str| read_bytes(&format!("http://127.0.0.1:{port}{path}"), Path::new("."), &policy);
+
+        let direct = fetch("/ok");
+        let inside = fetch("/inside");
+        let outside = fetch("/outside");
+        // The refused hop never connects, so wake the server for its last accept.
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        server.join().unwrap();
+
+        assert_eq!(direct.as_deref(), Some(b"hello".as_slice()));
+        assert_eq!(inside.as_deref(), Some(b"hello".as_slice()));
+        assert!(outside.is_none());
+    }
 }

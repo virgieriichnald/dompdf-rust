@@ -450,6 +450,7 @@ dependencies = [
  "resvg",
  "scraper",
  "ttf-parser",
+ "unicode-bidi",
  "ureq",
 ]
 

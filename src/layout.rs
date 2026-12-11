@@ -1414,9 +1414,6 @@ fn visual_order(items: Vec<InlineItem>, rtl: bool) -> Vec<InlineItem> {
     let Some(lowest_odd) = levels.iter().copied().filter(|level| level % 2 == 1).min() else {
         return items;
     };
-    if highest == 0 {
-        return items;
-    }
 
     let mut order: Vec<usize> = (0..items.len()).collect();
     for level in (lowest_odd..=highest).rev() {

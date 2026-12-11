@@ -1189,6 +1189,11 @@ fn encode_font_text(
     }
 }
 
+/// The vector drawing for an image slot, if that image is an SVG.
+fn vector_image(document: &Document, index: usize) -> Option<&VectorImage> {
+    document.images.get(index)?.vector.as_ref()
+}
+
 fn collect_opacities(document: &Document) -> Vec<f32> {
     let mut values: Vec<f32> = Vec::new();
     let mut push = |alpha: f32| {
@@ -1220,11 +1225,7 @@ fn collect_opacities(document: &Document) -> Vec<f32> {
                         }
                     }
                     InlineItem::Image(image) => {
-                        if let Some(vector) = document
-                            .images
-                            .get(image.image)
-                            .and_then(|asset| asset.vector.as_ref())
-                        {
+                        if let Some(vector) = vector_image(document, image.image) {
                             for path in &vector.paths {
                                 if let Some(fill) = path.fill {
                                     push(fill.alpha);
@@ -2110,11 +2111,7 @@ fn build_content(
                     let y = height - margin_top - top - image.height;
                     let name = format!("Im{}", image.image + 1);
 
-                    match document
-                        .images
-                        .get(image.image)
-                        .and_then(|asset| asset.vector.as_ref())
-                    {
+                    match vector_image(document, image.image) {
                         Some(vector) => draw_vector_image(
                             &mut content,
                             vector,

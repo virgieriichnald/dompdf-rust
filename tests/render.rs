@@ -3153,3 +3153,53 @@ fn empty_cells_keep_their_height() {
     // 40px is 30pt.
     assert!(raw.lines().any(|line| line.ends_with(" re") && line.split_whitespace().nth(3) == Some("30")), "{raw}");
 }
+
+#[test]
+fn percent_columns_never_overflow_and_box_grids_shrink_to_fit() {
+    let cells = "<td style=\"width:33.33%;background:#ff0000;padding:0\">x</td>".repeat(4);
+    let boxes = "<td style=\"padding:0\"><div style=\"width:40px;height:40px;background:#00ff00\"></div></td>".repeat(2);
+    let raw = raw_pdf(&html2pdf_rs::render_html(&format!(
+        "<table style=\"width:400px;border-collapse:collapse\"><tr>{cells}</tr></table><table style=\"border-collapse:collapse\"><tr>{boxes}</tr></table>"
+    )));
+    let widths = |color: &str| {
+        let mut fill = "";
+        let mut found = Vec::new();
+        for line in raw.lines() {
+            if line.ends_with(" rg") {
+                fill = line;
+            } else if line.ends_with(" re") && fill == color {
+                found.push(line.split_whitespace().nth(2).unwrap().parse::<f32>().unwrap());
+            }
+        }
+        found
+    };
+
+    // 400px = 300pt shared by four columns; two 40px boxes stay 30pt each.
+    assert_eq!(widths("1 0 0 rg"), vec![75.0; 4], "{raw}");
+    assert!(widths("0 1 0 rg").iter().all(|&width| width == 30.0), "{raw}");
+}
+
+#[test]
+fn child_blocks_inherit_text_align_and_hidden_cells_clip() {
+    let x_of = |html: &str| {
+        let raw = raw_pdf(&html2pdf_rs::render_html(html));
+        let line = raw.lines().find(|line| line.ends_with(" Tm")).expect("text").to_string();
+        line.split_whitespace().nth(4).unwrap().parse::<f32>().unwrap()
+    };
+    assert!(x_of("<div style=\"text-align:center\"><div>x</div></div>") > 200.0);
+
+    let raw = raw_pdf(&html2pdf_rs::render_html(
+        "<table style=\"width:100px;table-layout:fixed\"><tr><td style=\"overflow:hidden;white-space:nowrap\">teks yang jauh lebih panjang dari selnya</td></tr></table>",
+    ));
+    assert!(raw.lines().any(|line| line.trim() == "W"), "{raw}");
+}
+
+#[test]
+fn universal_margin_reset_removes_page_margins() {
+    let raw = raw_pdf(&html2pdf_rs::render_html(
+        "<style>@page { margin: 20mm } * { margin: 0; padding: 0 }</style><p>x</p>",
+    ));
+    let line = raw.lines().find(|line| line.ends_with(" Tm")).expect("text");
+
+    assert_eq!(line.split_whitespace().nth(4), Some("0"), "{line}");
+}

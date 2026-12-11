@@ -721,6 +721,7 @@ impl Style {
         Self {
             color: parent.color,
             color_alpha: parent.color_alpha,
+            text_align: parent.text_align,
             font_family: parent.font_family.clone(),
             font_size: parent.font_size,
             bold: parent.bold,
@@ -1163,7 +1164,39 @@ pub fn parse_page_rules(
         collect_page_rules(text, media, scale, &mut rules);
     }
 
+    // Like dompdf, whose `*` selector also matches the page box: `* { margin: 0 }` removes the
+    // `@page` margins. shortcut: only a top-level `*` rule with a zero margin is honoured.
+    if sheets.iter().any(|(text, _)| zeroes_universal_margin(text)) {
+        let page = &mut rules.default;
+        page.margin = Some(0.0);
+        page.margin_top = Some(0.0);
+        page.margin_right = Some(0.0);
+        page.margin_bottom = Some(0.0);
+        page.margin_left = Some(0.0);
+    }
+
     rules
+}
+
+fn zeroes_universal_margin(input: &str) -> bool {
+    let text = strip_comments(input);
+    let mut rest = text.as_str();
+    while rest.contains('{') {
+        let Some((prelude, body, end)) = find_block(rest, 0) else {
+            break;
+        };
+        // Statements such as `@import …;` can precede the selector.
+        let selector = prelude.rsplit(';').next().unwrap_or_default().trim();
+        if selector == "*"
+            && parse_declarations(&body)
+                .iter()
+                .any(|(property, value)| property == "margin" && matches!(value.trim(), "0" | "0px" | "0pt"))
+        {
+            return true;
+        }
+        rest = &rest[end..];
+    }
+    false
 }
 
 enum PageTarget {

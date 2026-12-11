@@ -4982,6 +4982,10 @@ fn emit_prepared_row(
                 base + x + padding_left + cell.collapsed_left,
                 top + padding_top + cell.collapsed_top + content_offset,
             );
+            if cell.style.overflow_hidden {
+                let clip = Effect::Clip { left: base + x, top, width: cell_width, height: row.height };
+                line.effects.insert(0, clip);
+            }
             collector.push_line(line);
         }
     }
@@ -5000,7 +5004,8 @@ fn percent_column_widths(percent: &[Option<f32>], desired: &[f32], minimum: &[f3
     let used: f32 = widths.iter().sum();
     let auto: Vec<usize> = (0..widths.len()).filter(|&column| percent[column].is_none()).collect();
     if auto.is_empty() {
-        if used > 0.0 && used < available {
+        // Scaled both ways: four `width: 33.33%` cells must not run off the page.
+        if used > 0.0 && used != available {
             for width in &mut widths {
                 *width *= available / used;
             }
@@ -5194,6 +5199,8 @@ fn layout_table<'a>(
     // Half of the outer left and right collapsed borders, which dompdf keeps out of the columns.
     let mut collapsed_outer = [0.0f32; 2];
     let mut measured = HashSet::new();
+    // A table of boxes only (a photo grid) shrinks to fit them instead of spreading out.
+    let mut text_free = true;
     for row in &grid {
         for (column_index, cell) in row.iter().enumerate() {
             let Some(cell) = cell else { continue };
@@ -5210,6 +5217,23 @@ fn layout_table<'a>(
                 &mut cell_styles,
             );
             let text = cell.element.text().collect::<String>();
+            text_free &= text.trim().is_empty();
+            // The widest box of a fixed size inside the cell: a sized `div` or `img`.
+            let box_width = cell
+                .element
+                .descendants()
+                .skip(1)
+                .filter_map(ElementRef::wrap)
+                .filter(|element| matches!(element.value().name(), "div" | "img"))
+                .filter_map(|element| {
+                    let child = style_for(&element, &cell_style, rules);
+                    child
+                        .width
+                        .or_else(|| element.attr("width").and_then(parse_length))
+                        .filter(|length| length.unit != Unit::Percent)
+                        .map(|length| length.resolve_with(child.font_size, child.px_scale))
+                })
+                .fold(0.0f32, f32::max);
             let natural = cell_style
                 .width_pt()
                 .or_else(|| {
@@ -5233,7 +5257,7 @@ fn layout_table<'a>(
             }
             let padding = cell_style.padding_left_pt() + cell_style.padding_right_pt()
                 + border_share * cell_style.border.as_ref().map_or(0.0, |b| b.side_width(1) + b.side_width(3));
-            let needed = natural + padding;
+            let needed = natural.max(box_width) + padding;
             if cell.colspan == 1 {
                 // `nowrap` text cannot break, so all of it is the narrowest the column can be.
                 let longest_word = if cell_style.white_space == WhiteSpace::Nowrap {
@@ -5244,7 +5268,7 @@ fn layout_table<'a>(
                         .fold(0.0f32, f32::max)
                 };
                 desired[column_index] = desired[column_index].max(needed);
-                minimum[column_index] = minimum[column_index].max(longest_word + padding);
+                minimum[column_index] = minimum[column_index].max(longest_word.max(box_width) + padding);
                 let cell_percent = cell_style
                     .width
                     .or_else(|| cell.element.attr("width").and_then(parse_length))
@@ -5325,7 +5349,9 @@ fn layout_table<'a>(
     } else {
         let desired_total: f32 = desired.iter().sum();
         let minimum_total: f32 = minimum.iter().sum();
-        if desired_total <= 0.0 {
+        if style.width.is_none() && text_free && desired_total > 0.0 && desired_total < available {
+            desired.clone()
+        } else if desired_total <= 0.0 {
             vec![available / column_count as f32; column_count]
         } else if available < desired_total && available > minimum_total {
             // dompdf Table.php case 1: share the slack between min and max widths.

@@ -382,6 +382,16 @@ pub struct Run {
     /// Baseline to bottom of the line box, in points.
     pub descent: f32,
     pub visible: bool,
+    /// Background of the inline (or inline-block) element the run belongs to.
+    pub background: Option<InlineBox>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct InlineBox {
+    pub color: [f32; 3],
+    pub alpha: f32,
+    pub padding_top: f32,
+    pub padding_bottom: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -1557,6 +1567,7 @@ struct Collector {
     block: BlockStyle,
     style_stack: Vec<BlockStyle>,
     link: Option<String>,
+    inline_box: Option<InlineBox>,
     lists: Vec<ListState>,
     struct_role: StructureRole,
     form_count: usize,
@@ -1627,6 +1638,7 @@ impl Collector {
             block: BlockStyle::default(),
             style_stack: Vec::new(),
             link: None,
+            inline_box: None,
             lists: Vec::new(),
             struct_role: StructureRole::Paragraph,
             form_count: 0,
@@ -1873,15 +1885,11 @@ impl Collector {
         self.wrapping = false;
     }
 
-    fn flush_line(&mut self) {
-        if self.current.is_empty() {
-            return;
-        }
-
-        let line = Line {
-            items: visual_order(std::mem::take(&mut self.current), self.block.rtl),
-            width: self.width,
-            height: self.height,
+    fn new_line(&self, items: Vec<InlineItem>, width: f32, height: f32) -> Line {
+        Line {
+            items,
+            width,
+            height,
             space_before: self.pending_before,
             space_after: 0.0,
             top: 0.0,
@@ -1920,7 +1928,23 @@ impl Collector {
             visible: !self.block.hidden,
             effects: Vec::new(),
             box_extend: [0.0; 2],
-        };
+        }
+    }
+
+    fn emit_empty_line(&mut self, height: f32) {
+        let mut line = self.new_line(Vec::new(), 0.0, height);
+        line.background_width = Some(self.block.content_width.unwrap_or(self.max_width));
+        self.pending_before = 0.0;
+        self.emit_line(line);
+    }
+
+    fn flush_line(&mut self) {
+        if self.current.is_empty() {
+            return;
+        }
+
+        let items = visual_order(std::mem::take(&mut self.current), self.block.rtl);
+        let line = self.new_line(items, self.width, self.height);
 
         self.width = 0.0;
         self.height = 0.0;
@@ -2075,6 +2099,14 @@ impl Collector {
 
     fn end_block(&mut self, style: &Style) {
         self.flush_line();
+        if let Some(height) = style.height_pt()
+            && height > 0.0
+            && (self.block.background.is_some() || self.block.border.is_some())
+            && self.block.start
+                == (self.pages.len().saturating_sub(1), self.pages.last().map_or(0, |page| page.lines.len()))
+        {
+            self.emit_empty_line(height);
+        }
         let mut min_extra = 0.0;
         if let Some(target) = style.height_pt() {
             let used = (self.cursor - self.block.cursor_start).max(0.0);
@@ -2630,6 +2662,7 @@ impl Collector {
             rise: style.baseline_shift,
             descent: self.text_descent(style),
             visible: !style.visibility_hidden,
+            background: self.inline_box,
         }));
         // A raised or lowered run needs room, so the line grows by its rise.
         self.height = self
@@ -4585,6 +4618,35 @@ fn walk_element(
             style.containing_width = width;
         }
     }
+    // An inline box paints behind its own text runs; blocks paint their own box.
+    let previous_inline_box = collector.inline_box;
+    let inline_padding = match style.background {
+        Some(color) if !is_block => {
+            // The space before the element belongs to the text outside its box.
+            if std::mem::take(&mut collector.pending_space) && !collector.current.is_empty() {
+                let space = collector.space_width(&style);
+                collector.push_run(" ", &style, space);
+            }
+            collector.inline_box = Some(InlineBox {
+                color,
+                alpha: style.background_alpha,
+                padding_top: style.padding_top_pt(),
+                padding_bottom: style.padding_bottom_pt(),
+            });
+            Some((style.padding_left_pt(), style.padding_right_pt()))
+        }
+        _ => {
+            if is_block {
+                collector.inline_box = None;
+            }
+            None
+        }
+    };
+    if let Some((left, _)) = inline_padding
+        && left > 0.0
+    {
+        collector.push_run("", &style, left);
+    }
     let previous_struct_role = collector.struct_role;
     collector.struct_role = match heading_level(tag) {
         Some(1) => StructureRole::Heading1,
@@ -4676,6 +4738,13 @@ fn walk_element(
     if let Some(content) = &after_content {
         collector.push_text(content, &after_style);
     }
+
+    if let Some((_, right)) = inline_padding
+        && right > 0.0
+    {
+        collector.push_run("", &style, right);
+    }
+    collector.inline_box = previous_inline_box;
 
     if is_block {
         collector.end_block(&style);
@@ -5166,10 +5235,14 @@ fn layout_table<'a>(
                 + border_share * cell_style.border.as_ref().map_or(0.0, |b| b.side_width(1) + b.side_width(3));
             let needed = natural + padding;
             if cell.colspan == 1 {
-                let longest_word = text
-                    .split_whitespace()
-                    .map(|word| collector.text_width(word, &cell_style))
-                    .fold(0.0f32, f32::max);
+                // `nowrap` text cannot break, so all of it is the narrowest the column can be.
+                let longest_word = if cell_style.white_space == WhiteSpace::Nowrap {
+                    collector.text_width(text.trim(), &cell_style)
+                } else {
+                    text.split_whitespace()
+                        .map(|word| collector.text_width(word, &cell_style))
+                        .fold(0.0f32, f32::max)
+                };
                 desired[column_index] = desired[column_index].max(needed);
                 minimum[column_index] = minimum[column_index].max(longest_word + padding);
                 let cell_percent = cell_style
@@ -5387,6 +5460,8 @@ fn layout_table<'a>(
             // The cursor is the content height. Summing lines double-counts a nested table,
             // whose cell boxes and their text are separate lines at the same height.
             let content_height = collector.cursor;
+            // `height` on a cell is its minimum: an empty cell used as a colour stripe has no content.
+            let min_content_height = cell_style.height_pt().unwrap_or(0.0);
 
             let mut lines = collector.pages.pop().expect("cell page").lines;
             // Borders and backgrounds here belong to the cell's children (a heading rule, a nested
@@ -5428,7 +5503,7 @@ fn layout_table<'a>(
             } else {
                 prepared.height = prepared
                     .height
-                    .max(content_height + padding_top + padding_bottom + collapsed_top);
+                    .max(content_height.max(min_content_height) + padding_top + padding_bottom + collapsed_top);
                 prepared.cells.push(prepared_cell);
             }
         }

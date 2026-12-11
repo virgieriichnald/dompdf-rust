@@ -1237,6 +1237,9 @@ fn collect_opacities(document: &Document) -> Vec<f32> {
                 match item {
                     InlineItem::Text(run) => {
                         push(run.alpha);
+                        if let Some(inline) = run.background {
+                            push(inline.alpha);
+                        }
                         for shadow in &run.text_shadow {
                             push(shadow.alpha);
                         }
@@ -2036,7 +2039,22 @@ fn build_content(
                         cursor += width;
                         continue;
                     }
+                    if let Some(inline) = run.background {
+                        let state = state_for(inline.alpha);
+                        content.save_state();
+                        if let Some(state) = state {
+                            let name = format!("GS{}", state + 1);
+                            content.op("gs").operand(Name(name.as_bytes()));
+                        }
+                        let [r, g, b] = inline.color;
+                        let y = baseline + run.rise - run.size * 0.25 - inline.padding_bottom;
+                        let height = run.size * 1.1 + inline.padding_top + inline.padding_bottom;
+                        content.set_fill_rgb(r, g, b).rect(cursor, y, width, height).fill_nonzero();
+                        content.restore_state();
+                    }
                     if bytes.is_empty() {
+                        // The padding of an inline box: no glyphs, but it takes space.
+                        cursor += width;
                         continue;
                     }
                     // `vertical-align` moves the glyphs but not the line box.

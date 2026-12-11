@@ -3132,3 +3132,24 @@ fn clip_boxes_move_with_table_cell_content() {
 
     assert!(y > clip[1] && y < clip[1] + clip[3], "text at {y} outside clip {clip:?}\n{raw}");
 }
+
+#[test]
+fn inline_backgrounds_and_empty_bars_are_painted() {
+    let raw = raw_pdf(&html2pdf_rs::render_html(
+        "<p>a <span style=\"background:#ff0000;padding:1px 8px\">b</span></p>\
+         <div style=\"background:#00ff00;height:6px;width:60%\"></div>",
+    ));
+
+    assert!(raw.contains("1 0 0 rg"), "badge fill: {raw}");
+    assert!(raw.contains("0 1 0 rg"), "bar fill: {raw}");
+}
+
+#[test]
+fn empty_cells_keep_their_height() {
+    let raw = raw_pdf(&html2pdf_rs::render_html(
+        "<table><tr><td style=\"height:40px;background:#ff0000;padding:0\"></td></tr></table>",
+    ));
+
+    // 40px is 30pt.
+    assert!(raw.lines().any(|line| line.ends_with(" re") && line.split_whitespace().nth(3) == Some("30")), "{raw}");
+}

@@ -373,8 +373,18 @@ pub fn render_html_with_base(html: &str, base: &Path) -> Vec<u8> {
 }
 
 pub fn render_html_with_options(html: &str, base: &Path, options: &Options) -> Vec<u8> {
-    let document = layout::Document::from_html_with_options(html, base, options);
-    pdf::write_pdf(&document)
+    // Layout recurses per nested element; a large stack keeps deep (capped) HTML from overflowing.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn_scoped(scope, || {
+                let document = layout::Document::from_html_with_options(html, base, options);
+                pdf::write_pdf(&document)
+            })
+            .expect("spawn render thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 
 pub(crate) const CP1252_HIGH: [char; 32] = [

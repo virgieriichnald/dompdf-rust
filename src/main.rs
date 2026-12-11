@@ -56,12 +56,18 @@ fn parse_args() -> io::Result<(Options, String, String)> {
                 let value = args.next().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "--paper needs a value")
                 })?;
-                options = Options::paper(&value).ok_or_else(|| {
+                let paper = Options::paper(&value).ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!("unknown paper: {value}"),
                     )
                 })?;
+                // Only the size changes; options given earlier (and --landscape) stay.
+                let landscape = options.width > options.height;
+                (options.width, options.height) = (paper.width, paper.height);
+                if landscape {
+                    options = options.landscape();
+                }
             }
             "--margin" => {
                 let value = args.next().ok_or_else(|| {

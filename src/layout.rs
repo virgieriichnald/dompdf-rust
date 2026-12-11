@@ -1477,6 +1477,8 @@ fn small_caps_pieces(word: &str, style: &Style) -> Vec<(String, Style)> {
 struct Collector {
     /// dompdf's fontHeightRatio; scales font height into line boxes and baselines.
     font_height_ratio: f32,
+    // Current element nesting depth in `walk`, capped so hostile HTML cannot overflow the stack.
+    depth: usize,
     pages: Vec<Page>,
     /// `position: fixed` overlays with the index of the page they were laid out on.
     /// They are copied to every later page when the document is finished.
@@ -1547,6 +1549,7 @@ impl Collector {
             }],
             fixed_overlays: Vec::new(),
             font_height_ratio: 1.1,
+            depth: 0,
             anchors: Vec::new(),
             bookmarks: Vec::new(),
             current: Vec::new(),
@@ -4186,7 +4189,27 @@ fn normalize_title(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Deeper elements are flattened to their text.
+const MAX_DEPTH: usize = 1000;
+
 fn walk(
+    element: ElementRef,
+    parent: &Style,
+    rules: &[Rule],
+    collector: &mut Collector,
+    previous_after: PageBreak,
+) -> PageBreak {
+    if collector.depth >= MAX_DEPTH {
+        collector.push_text(&element.text().collect::<String>(), parent);
+        return previous_after;
+    }
+    collector.depth += 1;
+    let result = walk_element(element, parent, rules, collector, previous_after);
+    collector.depth -= 1;
+    result
+}
+
+fn walk_element(
     element: ElementRef,
     parent: &Style,
     rules: &[Rule],
@@ -4531,6 +4554,8 @@ struct TableCell<'a> {
     element: ElementRef<'a>,
     colspan: usize,
     rowspan: usize,
+    /// Row the cell starts in; later rows of a rowspan only hold its place.
+    row: usize,
 }
 
 #[derive(Clone)]
@@ -4557,8 +4582,33 @@ fn prepare_cell_style(
     background: Option<[f32; 3]>,
     border: Option<BorderSpec>,
     padding: [Length; 4],
+    // Styles of cells and their rows/row groups by element address, so each is computed once per table.
+    cache: &mut HashMap<usize, Style>,
 ) -> Style {
-    let mut cell_style = style_for(&cell.element, style, rules);
+    let key = cell.element.value() as *const _ as usize;
+    if let Some(cached) = cache.get(&key) {
+        return cached.clone();
+    }
+    // Cells inherit through their row and row group (tbody carries vertical-align: middle).
+    let groups = cell
+        .element
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .take_while(|ancestor| ancestor.value().name() != "table")
+        .collect::<Vec<_>>();
+    let mut parent = style.clone();
+    for group in groups.iter().rev() {
+        let group_key = group.value() as *const _ as usize;
+        parent = match cache.get(&group_key) {
+            Some(cached) => cached.clone(),
+            None => {
+                let group_style = style_for(group, &parent, rules);
+                cache.insert(group_key, group_style.clone());
+                group_style
+            }
+        };
+    }
+    let mut cell_style = style_for(&cell.element, &parent, rules);
     if cell_style.background.is_none() {
         cell_style.background = background;
     }
@@ -4577,6 +4627,7 @@ fn prepare_cell_style(
         cell_style.padding_bottom = padding[2];
         cell_style.padding_left = padding[3];
     }
+    cache.insert(key, cell_style.clone());
     cell_style
 }
 
@@ -4633,7 +4684,8 @@ fn emit_prepared_row(
             .iter()
             .map(|line| line.space_before + line.height + line.space_after)
             .sum::<f32>();
-        let free = (row.height - content_height).max(0.0);
+        let free =
+            (row.height - content_height - padding_top - padding_bottom - cell.collapsed_top).max(0.0);
         let content_offset = match cell.style.vertical_align {
             VerticalAlign::Top => 0.0,
             VerticalAlign::Middle => free * 0.5,
@@ -4748,19 +4800,32 @@ fn layout_table<'a>(
     collector: &mut Collector,
     break_before: PageBreak,
 ) {
+    // `display` of elements styled against the table, memoised: rows and their ancestors are asked often.
+    let displays = std::cell::RefCell::new(HashMap::new());
+    let display_of = |element: &ElementRef| {
+        *displays
+            .borrow_mut()
+            .entry(element.value() as *const _ as usize)
+            .or_insert_with(|| style_for(element, style, rules).display)
+    };
+    let mut cell_styles = HashMap::new();
     let rows = table
         .descendants()
         .filter_map(ElementRef::wrap)
         .filter(|row| {
-            style_for(row, style, rules).display == Display::TableRow
+            display_of(row) == Display::TableRow
                 && !row
                     .ancestors()
                     .filter_map(ElementRef::wrap)
                     .any(|ancestor| {
                         !std::ptr::eq(ancestor.value(), table.value())
-                            && style_for(&ancestor, style, rules).display == Display::Table
+                            && display_of(&ancestor) == Display::Table
                     })
         })
+        .collect::<Vec<_>>();
+    let row_styles = rows
+        .iter()
+        .map(|row| style_for(row, style, rules))
         .collect::<Vec<_>>();
     let caption = table
         .children()
@@ -4804,60 +4869,55 @@ fn layout_table<'a>(
         style.border_spacing.max(0.0)
     };
 
-    let mut grid = Vec::<Vec<Option<TableCell>>>::new();
-    let mut cursors = Vec::new();
+    // Rows grow as cells are placed, so colspan and rowspan add the columns they need.
+    let mut grid = vec![Vec::<Option<TableCell>>::new(); rows.len()];
+    let mut cursors = vec![0usize; rows.len()];
     let mut column_count = 0usize;
 
-    for row in &rows {
-        let row_style = style_for(row, style, rules);
-        let cells = row
+    for (row_index, row) in rows.iter().enumerate() {
+        // Same answer as styling the cell against its row: display only inherits via `inherit`, and neither
+        // a row nor the table is a table-cell.
+        for cell in row
             .children()
             .filter_map(ElementRef::wrap)
-            .filter(|cell| style_for(cell, &row_style, rules).display == Display::TableCell)
-            .collect::<Vec<_>>();
-        column_count = column_count.max(cells.len());
-        grid.push(vec![None; column_count.max(1)]);
-        cursors.push(0usize);
+            .filter(|cell| display_of(cell) == Display::TableCell)
+        {
+            while grid[row_index]
+                .get(cursors[row_index])
+                .is_some_and(Option::is_some)
+            {
+                cursors[row_index] += 1;
+            }
+
+            let column = cursors[row_index];
+            // HTML caps colspan at 1000.
+            let colspan = parse_positive_attr(cell.attr("colspan")).unwrap_or(1).min(1000);
+            let rowspan = parse_positive_attr(cell.attr("rowspan")).unwrap_or(1);
+            let item = TableCell {
+                element: cell,
+                colspan,
+                rowspan,
+                row: row_index,
+            };
+
+            let row_end = (row_index + rowspan).min(grid.len());
+            let column_end = column + colspan;
+            column_count = column_count.max(column_end);
+            for row in grid.iter_mut().take(row_end).skip(row_index) {
+                if row.len() < column_end {
+                    row.resize(column_end, None);
+                }
+                for slot in &mut row[column..column_end] {
+                    *slot = Some(item.clone());
+                }
+            }
+            cursors[row_index] = column_end;
+        }
     }
 
     column_count = column_count.max(1);
     for row in &mut grid {
         row.resize(column_count, None);
-    }
-
-    for (row_index, row) in rows.iter().enumerate() {
-        let row_style = style_for(row, style, rules);
-        for cell in row
-            .children()
-            .filter_map(ElementRef::wrap)
-            .filter(|cell| style_for(cell, &row_style, rules).display == Display::TableCell)
-        {
-            while cursors[row_index] < column_count && grid[row_index][cursors[row_index]].is_some()
-            {
-                cursors[row_index] += 1;
-            }
-            if cursors[row_index] >= column_count {
-                break;
-            }
-
-            let column = cursors[row_index];
-            let colspan = parse_positive_attr(cell.attr("colspan")).unwrap_or(1);
-            let rowspan = parse_positive_attr(cell.attr("rowspan")).unwrap_or(1);
-            let item = TableCell {
-                element: cell,
-                colspan: colspan.min(column_count - column),
-                rowspan,
-            };
-
-            let row_end = (row_index + rowspan).min(grid.len());
-            let column_end = (column + item.colspan).min(column_count);
-            for row in grid.iter_mut().take(row_end).skip(row_index) {
-                for slot in row.iter_mut().take(column_end).skip(column) {
-                    *slot = Some(item.clone());
-                }
-            }
-            cursors[row_index] = column + item.colspan;
-        }
     }
 
     let mut desired = vec![0.0f32; column_count];
@@ -4866,10 +4926,10 @@ fn layout_table<'a>(
     // Half of the outer left and right collapsed borders, which dompdf keeps out of the columns.
     let mut collapsed_outer = [0.0f32; 2];
     let mut measured = HashSet::new();
-    for (row_index, row) in grid.iter().enumerate() {
+    for row in &grid {
         for (column_index, cell) in row.iter().enumerate() {
             let Some(cell) = cell else { continue };
-            if !measured.insert((row_index, column_index)) {
+            if !measured.insert(cell.element.id()) {
                 continue;
             }
             let cell_style = prepare_cell_style(
@@ -4879,6 +4939,7 @@ fn layout_table<'a>(
                 table_background,
                 table_border,
                 table_padding,
+                &mut cell_styles,
             );
             let text = cell.element.text().collect::<String>();
             let natural = cell_style
@@ -4904,15 +4965,24 @@ fn layout_table<'a>(
             }
             let padding = cell_style.padding_left_pt() + cell_style.padding_right_pt()
                 + border_share * cell_style.border.as_ref().map_or(0.0, |b| b.side_width(1) + b.side_width(3));
-            let needed = (natural + padding) / cell.colspan as f32;
-            let longest_word = text
-                .split_whitespace()
-                .map(|word| collector.text_width(word, &cell_style))
-                .fold(0.0f32, f32::max);
-            let needed_min = (longest_word + padding) / cell.colspan as f32;
-            for column in column_index..(column_index + cell.colspan).min(column_count) {
-                desired[column] = desired[column].max(needed);
-                minimum[column] = minimum[column].max(needed_min);
+            let needed = natural + padding;
+            if cell.colspan == 1 {
+                let longest_word = text
+                    .split_whitespace()
+                    .map(|word| collector.text_width(word, &cell_style))
+                    .fold(0.0f32, f32::max);
+                desired[column_index] = desired[column_index].max(needed);
+                minimum[column_index] = minimum[column_index].max(longest_word + padding);
+            } else {
+                // dompdf Cellmap: a spanning cell widens its columns evenly, only when together they are too narrow.
+                let span = column_index..(column_index + cell.colspan).min(column_count);
+                let current: f32 = desired[span.clone()].iter().sum();
+                if needed > current {
+                    let increment = (needed - current) / span.len() as f32;
+                    for column in span {
+                        desired[column] += increment;
+                    }
+                }
             }
         }
     }
@@ -4939,6 +5009,7 @@ fn layout_table<'a>(
                 table_background,
                 table_border,
                 table_padding,
+                &mut cell_styles,
             );
             let width = cell_style.width_pt().or_else(|| {
                 cell.element
@@ -4996,18 +5067,17 @@ fn layout_table<'a>(
         .filter(|row| {
             row.ancestors()
                 .filter_map(ElementRef::wrap)
-                .any(|ancestor| {
-                    style_for(&ancestor, style, rules).display == Display::TableHeaderGroup
-                })
-                || style_for(row, style, rules).display == Display::TableHeaderGroup
+                .any(|ancestor| display_of(&ancestor) == Display::TableHeaderGroup)
+                || display_of(row) == Display::TableHeaderGroup
         })
         .map(|row| row.value() as *const _ as usize)
         .collect::<HashSet<_>>();
     let mut header_row: Option<PreparedRow> = None;
 
     let mut previous_row_after = PageBreak::Auto;
+    let mut pending_spans: Vec<(PreparedCell, usize, f32, usize)> = Vec::new();
     for row_index in 0..grid.len() {
-        let row_style = style_for(&rows[row_index], style, rules);
+        let row_style = &row_styles[row_index];
         let row_before = combined_page_break(previous_row_after, row_style.page_break_before);
         collector.check_forced_page_break("tr", row_before);
         collector
@@ -5018,12 +5088,13 @@ fn layout_table<'a>(
             cells: Vec::new(),
         };
         let mut visited = HashSet::new();
+        let mut spanning = Vec::new();
 
         for column_index in 0..column_count {
             let Some(cell) = grid[row_index][column_index].clone() else {
                 continue;
             };
-            if visited.contains(&(row_index, column_index)) {
+            if cell.row != row_index || visited.contains(&(row_index, column_index)) {
                 continue;
             }
             for target_row in row_index..(row_index + cell.rowspan).min(grid.len()) {
@@ -5039,6 +5110,7 @@ fn layout_table<'a>(
                 table_background,
                 table_border,
                 table_padding,
+                &mut cell_styles,
             );
             let padding_left = cell_style.padding_left_pt();
             let padding_right = cell_style.padding_right_pt();
@@ -5129,17 +5201,24 @@ fn layout_table<'a>(
                 (Some(border), BorderCollapse::Collapse) => (border.side_width(0), border.side_width(3)),
                 _ => (0.0, 0.0),
             };
-            prepared.height = prepared
-                .height
-                .max(content_height + padding_top + padding_bottom + collapsed_top);
-            prepared.cells.push(PreparedCell {
+            let prepared_cell = PreparedCell {
                 column: column_index,
                 colspan: cell.colspan,
                 style: cell_style,
                 lines,
                 collapsed_top,
                 collapsed_left,
-            });
+            };
+            let last_row = (row_index + cell.rowspan).min(grid.len()) - 1;
+            if last_row > row_index {
+                // shortcut: a rowspan cell taller than its rows overflows them, instead of growing the last row.
+                spanning.push((prepared_cell, last_row));
+            } else {
+                prepared.height = prepared
+                    .height
+                    .max(content_height + padding_top + padding_bottom + collapsed_top);
+                prepared.cells.push(prepared_cell);
+            }
         }
 
         let is_header = header_ptrs.contains(&(rows[row_index].value() as *const _ as usize));
@@ -5158,6 +5237,28 @@ fn layout_table<'a>(
 
         let row_top = collector.reserve(prepared.height, space_before);
         emit_prepared_row(collector, &prepared, row_top, &column_widths, spacing);
+        // Rowspan cells are drawn once, over all their rows, when the last one is placed.
+        let page = collector.pages.len();
+        for (cell, last_row) in spanning {
+            pending_spans.push((cell, last_row, row_top, page));
+        }
+        for span in &mut pending_spans {
+            if span.3 != page {
+                // shortcut: a rowspan cut by a page break restarts on the new page, its earlier part stays empty.
+                (span.2, span.3) = (row_top, page);
+            }
+        }
+        let (finished, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut pending_spans)
+            .into_iter()
+            .partition(|span| span.1 <= row_index);
+        pending_spans = waiting;
+        for (cell, _, top, _) in finished {
+            let span_row = PreparedRow {
+                height: row_top + prepared.height - top,
+                cells: vec![cell],
+            };
+            emit_prepared_row(collector, &span_row, top, &column_widths, spacing);
+        }
         if spacing > 0.0 {
             collector.cursor += spacing;
         }

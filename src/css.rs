@@ -988,6 +988,9 @@ pub enum PseudoElement {
 #[derive(Clone, Debug)]
 pub struct Rule {
     pub selectors: Vec<Selector>,
+    /// Lowercase tag name the selector's subject must have, when the selector fixes one;
+    /// lets matching skip rules for other tags without running the matcher.
+    pub subject_tag: Option<String>,
     pub declarations: Vec<Declaration>,
     pub specificity: u32,
     pub order: usize,
@@ -1341,7 +1344,7 @@ fn stylesheets(
 
     let mut expanded = Vec::new();
     for (text, sheet_base) in raw {
-        expand_css(&text, &sheet_base, media, policy, &mut expanded);
+        expand_css(&text, &sheet_base, media, policy, &mut expanded, 0);
     }
     expanded
 }
@@ -1352,6 +1355,7 @@ fn expand_css(
     media: &MediaContext,
     policy: &ResourcePolicy,
     out: &mut Vec<(String, PathBuf)>,
+    depth: usize,
 ) {
     let clean = strip_comments(input);
     let mut segments = Vec::new();
@@ -1368,6 +1372,8 @@ fn expand_css(
         let statement = &after[..semicolon];
         if let Some(url) = extract_url(statement).or_else(|| extract_quoted_value(statement))
             && media_matches(import_media(statement), media)
+            // Stops import cycles (a.css importing itself or b.css importing a.css).
+            && depth < 8
             && let Some(text) = read_text(&url, base, policy)
         {
             imports.push((text, resource_base(&url, base)));
@@ -1381,7 +1387,7 @@ fn expand_css(
             out.push((text, segment_base));
         }
         if let Some((import, import_base)) = imports.get(index) {
-            expand_css(import, import_base, media, policy, out);
+            expand_css(import, import_base, media, policy, out, depth + 1);
         }
     }
 }
@@ -1749,6 +1755,7 @@ pub fn parse_css(input: &str, order: &mut usize, media: &MediaContext, origin: u
             if let Ok(selector) = Selector::parse(text) {
                 rules.push(Rule {
                     selectors: vec![selector],
+                    subject_tag: subject_tag(text),
                     declarations: declarations.clone(),
                     specificity: specificity(text),
                     order: *order,
@@ -1763,6 +1770,31 @@ pub fn parse_css(input: &str, order: &mut usize, media: &MediaContext, origin: u
     rules
 }
 
+/// Tag name required by the last compound of `selector`, or `None` when it does not fix one
+/// (universal, class/id/attribute/pseudo only, namespaced or escaped).
+fn subject_tag(selector: &str) -> Option<String> {
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (index, ch) in selector.char_indices() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            '>' | '+' | '~' | ' ' | '\t' | '\n' | '\r' | '\x0c' if depth == 0 => {
+                start = index + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let compound = &selector[start..];
+    let end = compound
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
+        .unwrap_or(compound.len());
+    let tag = &compound[..end];
+    let starts_with_letter = tag.starts_with(|ch: char| ch.is_ascii_alphabetic());
+    let namespaced_or_escaped = matches!(compound[end..].chars().next(), Some('|' | '\\'));
+    (starts_with_letter && !namespaced_or_escaped).then(|| tag.to_ascii_lowercase())
+}
+
 fn split_pseudo_element(selector: &str) -> (&str, PseudoElement) {
     for (suffix, pseudo) in [
         ("::before", PseudoElement::Before),
@@ -1775,6 +1807,25 @@ fn split_pseudo_element(selector: &str) -> (&str, PseudoElement) {
         }
     }
     (selector, PseudoElement::None)
+}
+
+#[cfg(test)]
+mod subject_tag_tests {
+    use super::subject_tag;
+
+    #[test]
+    fn finds_the_tag_of_the_last_compound_only() {
+        assert_eq!(subject_tag("td").as_deref(), Some("td"));
+        assert_eq!(subject_tag("table > TR").as_deref(), Some("tr"));
+        assert_eq!(subject_tag("ul li.item:first-child").as_deref(), Some("li"));
+        assert_eq!(subject_tag("div+p").as_deref(), Some("p"));
+        assert_eq!(subject_tag("h1 ~ h2-x").as_deref(), Some("h2-x"));
+        assert_eq!(subject_tag("a[title='x > y']").as_deref(), Some("a"));
+        assert_eq!(subject_tag("p:not(div span)").as_deref(), Some("p"));
+        for none in ["*", ".a", "#id", "div .a", "[href]", ":root", "svg|rect", "div *", "a\\:b"] {
+            assert_eq!(subject_tag(none), None, "{none}");
+        }
+    }
 }
 
 fn split_top_level(input: &str, delimiter: char) -> Vec<String> {
@@ -2044,9 +2095,15 @@ fn collect_matching_declarations(
     pseudo: PseudoElement,
 ) -> Vec<CascadedDeclaration> {
     let mut declarations = Vec::new();
+    let tag = element.value().name();
     for rule in rules
         .iter()
         .filter(|rule| rule.pseudo == pseudo)
+        .filter(|rule| {
+            rule.subject_tag
+                .as_deref()
+                .is_none_or(|subject| subject.eq_ignore_ascii_case(tag))
+        })
         .filter(|rule| {
             rule.selectors
                 .iter()
@@ -2100,6 +2157,16 @@ fn apply_cascaded(style: &mut Style, parent: &Style, mut declarations: Vec<Casca
         parent.containing_width,
         parent.containing_height,
     );
+    // `vertical-align: inherit` (dompdf's UA sheet sets it on td/th, middle on tr).
+    if resolved
+        .iter()
+        .rev()
+        .find(|declaration| declaration.property == "vertical-align")
+        .is_some_and(|declaration| declaration.value.trim().eq_ignore_ascii_case("inherit"))
+    {
+        style.vertical_align = parent.vertical_align;
+        style.baseline_shift = parent.baseline_shift;
+    }
 }
 
 fn resolve_value(

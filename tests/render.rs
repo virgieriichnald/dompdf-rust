@@ -2609,3 +2609,95 @@ fn centred_text_in_table_cell_stays_in_its_cell() {
     let (x, _) = *text_matrices(&raw).first().unwrap();
     assert!(x > 36.0 && x < 80.0, "centred cell text at x {x}");
 }
+
+#[test]
+fn deep_nesting_renders_without_stack_overflow() {
+    let depth = 5000;
+    let html = format!("{}deepest{}", "<div>".repeat(depth), "</div>".repeat(depth));
+    let raw = String::from_utf8_lossy(&html2pdf_rs::render_html(&html)).into_owned();
+
+    assert!(raw.contains("(deepest)"));
+}
+
+#[test]
+fn self_importing_stylesheet_does_not_loop() {
+    let dir = std::env::temp_dir().join(format!("html2pdf-import-loop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("loop.css"), "@import \"loop.css\"; p { color: red }").unwrap();
+    let pdf = html2pdf_rs::render_html_with_base(
+        "<link rel=\"stylesheet\" href=\"loop.css\"><p>Looped</p>",
+        &dir,
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+
+    assert!(raw.contains("(Looped)"));
+    assert!(raw.contains("1 0 0 rg"));
+}
+
+#[test]
+fn colspan_and_rowspan_add_columns_instead_of_dropping_cells() {
+    let pdf = html2pdf_rs::render_html(
+        "<table><tr><td colspan=\"2\">AAA</td><td>BBB</td></tr><tr><td>a</td><td>b</td></tr></table>\
+         <table><tr><td rowspan=\"2\">A</td><td>B</td></tr><tr><td>C</td><td>DDD</td></tr></table>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+
+    assert!(raw.contains("(BBB)"));
+    assert!(raw.contains("(DDD)"));
+}
+
+#[test]
+fn cli_paper_keeps_earlier_options() {
+    let dir = std::env::temp_dir().join(format!("html2pdf-cli-paper-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.html");
+    let output = dir.join("out.pdf");
+    std::fs::write(&input, "<p>x</p>").unwrap();
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_html2pdf-rs"))
+        .args(["--encrypt", "secret", "--landscape", "--paper", "letter"])
+        .arg(&input)
+        .arg(&output)
+        .status()
+        .unwrap();
+    let raw = String::from_utf8_lossy(&std::fs::read(&output).unwrap()).into_owned();
+
+    assert!(status.success());
+    assert!(raw.contains("/Encrypt"));
+    assert!(raw.contains("/MediaBox [0 0 792 612]"));
+}
+
+#[test]
+fn rowspan_cell_is_drawn_once_and_centred_like_dompdf() {
+    // Positions measured from dompdf 3.x output for the same document.
+    let pdf = html2pdf_rs::render_html(
+        "<style>@page{margin:36pt} body{margin:0;font-family:'Times New Roman';font-size:10pt} \
+         table{border-collapse:collapse;width:100%} td{border:1px solid #000;padding:3px}</style>\
+         <table><tr><td rowspan=\"2\">RA</td><td>RB</td></tr><tr><td>RC</td><td>RD</td></tr></table>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    let at = |text: &str| {
+        let index = raw.find(&format!("({text}) Tj")).unwrap();
+        *text_matrices(&raw[..index]).last().unwrap()
+    };
+
+    assert_eq!(raw.matches("(RA) Tj").count(), 1);
+    for (text, x, y) in [("RA", 39.0, 784.8), ("RB", 214.9, 793.4), ("RD", 385.7, 776.3)] {
+        let (actual_x, actual_y) = at(text);
+        assert!((actual_x - x).abs() < 0.1 && (actual_y - y).abs() < 0.1, "{text}: {actual_x},{actual_y}");
+    }
+}
+
+#[test]
+fn spanning_cell_widens_columns_like_dompdf() {
+    let pdf = html2pdf_rs::render_html(
+        "<style>@page{margin:36pt} body{margin:0;font-family:'Times New Roman';font-size:10pt} \
+         table{border-collapse:collapse;width:100%} td{border:1px solid #000;padding:3px}</style>\
+         <table><tr><td>No</td><td>Nama</td><td>Ket</td></tr>\
+         <tr><td>1</td><td colspan=\"2\">Gabungan dua kolom</td></tr></table>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    let index = raw.find("(Ket) Tj").unwrap();
+    let (x, _) = *text_matrices(&raw[..index]).last().unwrap();
+
+    assert!((x - 364.9).abs() < 0.1, "{x}");
+}

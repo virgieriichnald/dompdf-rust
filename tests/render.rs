@@ -3203,3 +3203,15 @@ fn universal_margin_reset_removes_page_margins() {
 
     assert_eq!(line.split_whitespace().nth(4), Some("0"), "{line}");
 }
+
+#[test]
+fn a_table_keeps_the_spacing_of_the_block_it_opens() {
+    let y = |html: &str| {
+        let raw = raw_pdf(&html2pdf_rs::render_html(html));
+        let line = raw.lines().filter(|line| line.ends_with(" Tm")).last().expect("text").to_string();
+        line.split_whitespace().nth(5).unwrap().parse::<f32>().unwrap()
+    };
+    let table = "<table><tr><td>x</td></tr></table>";
+
+    assert!(y(table) - y(&format!("<div style=\"margin-top:40px\">{table}</div>")) >= 29.0);
+}

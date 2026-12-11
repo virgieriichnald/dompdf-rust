@@ -2049,8 +2049,15 @@ fn build_content(
                         let [r, g, b] = inline.color;
                         let y = baseline + run.rise - run.size * 0.25 - inline.padding_bottom;
                         let height = run.size * 1.1 + inline.padding_top + inline.padding_bottom;
-                        content.set_fill_rgb(r, g, b).rect(cursor, y, width, height).fill_nonzero();
+                        if inline.alpha > 0.0 {
+                            content.set_fill_rgb(r, g, b).rect(cursor, y, width, height).fill_nonzero();
+                        }
                         content.restore_state();
+                        if let Some((thickness, [r, g, b])) = inline.top_border {
+                            content.save_state();
+                            content.set_fill_rgb(r, g, b).rect(cursor, y + height, width, thickness).fill_nonzero();
+                            content.restore_state();
+                        }
                     }
                     if bytes.is_empty() {
                         // The padding of an inline box: no glyphs, but it takes space.

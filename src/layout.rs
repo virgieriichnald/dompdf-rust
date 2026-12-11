@@ -392,6 +392,8 @@ pub struct InlineBox {
     pub alpha: f32,
     pub padding_top: f32,
     pub padding_bottom: f32,
+    /// `border-top` of an inline box: the rule above a signature name.
+    pub top_border: Option<(f32, [f32; 3])>,
 }
 
 #[derive(Clone, Debug)]
@@ -2115,6 +2117,7 @@ impl Collector {
                 self.cursor += min_extra;
             }
         }
+        self.box_around_tables(style);
         if !self.extend_block_box(min_extra) && min_extra > 0.0 {
             if let Some(last) = self.pages.last_mut().and_then(|page| page.lines.last_mut()) {
                 last.space_after = last.space_after.max(min_extra);
@@ -2186,6 +2189,33 @@ impl Collector {
         self.pages[first_page].lines[first_line].box_extend[0] = top;
         self.pages[last_page].lines[last_line].box_extend[1] = bottom + extra_bottom;
         true
+    }
+
+    /// A bordered block holding only table cells has no line of its own to carry the border,
+    /// so it gets one box over its whole height.
+    /// shortcut: skipped when the block spans pages.
+    fn box_around_tables(&mut self, style: &Style) {
+        let Some(border) = self.block.border else {
+            return;
+        };
+        let (start_page, start_line) = self.block.start;
+        let Some(page) = self.pages.get(start_page).filter(|_| start_page + 1 == self.pages.len()) else {
+            return;
+        };
+        let inside = &page.lines[start_line.min(page.lines.len())..];
+        if inside.is_empty() || inside.iter().any(|line| line.border == Some(border)) {
+            return;
+        }
+        let edges = border.side_width(0) + style.padding_top_pt();
+        let top = inside.iter().map(|line| line.top).fold(f32::MAX, f32::min) - edges;
+        let height = self.cursor + self.offset_y - top;
+        let width = self.block.box_width;
+        let mut line = self.new_line(Vec::new(), width, height.max(0.0));
+        line.top = top;
+        line.left = self.offset_x;
+        line.border = Some(border);
+        line.background_width = Some(width);
+        self.pages[start_page].lines.insert(start_line, line);
     }
 
     fn trim_block_border_edges(&mut self, style: &Style) {
@@ -4620,32 +4650,57 @@ fn walk_element(
     }
     // An inline box paints behind its own text runs; blocks paint their own box.
     let previous_inline_box = collector.inline_box;
-    let inline_padding = match style.background {
-        Some(color) if !is_block => {
+    let mut inline_edges = None;
+    if is_block {
+        collector.inline_box = None;
+    } else if !matches!(tag, "img" | "input" | "select" | "textarea" | "br") {
+        let top_border = style
+            .border
+            .filter(|border| border.top && border.side_width(0) > 0.0)
+            .map(|border| (border.side_width(0), border.side_color(0)));
+        let empty = element.children().next().is_none();
+        let boxed = style.background.is_some() || top_border.is_some();
+        let (mut left, mut right) = if boxed {
+            (style.padding_left_pt(), style.padding_right_pt())
+        } else {
+            (0.0, 0.0)
+        };
+        // `width`/`min-width` of an inline box: spread around the (centred) text.
+        let wanted = style.width_pt().filter(|_| boxed);
+        if let Some(wanted) = wanted {
+            let text = element.text().collect::<String>();
+            let free = wanted - collector.text_width(text.trim(), &style);
+            if free > 0.0 {
+                left += free / 2.0;
+                right += free / 2.0;
+            }
+        }
+        let margins = (style.margin_left_pt(), style.margin_right_pt());
+        if boxed || margins.0 > 0.0 || margins.1 > 0.0 {
             // The space before the element belongs to the text outside its box.
             if std::mem::take(&mut collector.pending_space) && !collector.current.is_empty() {
                 let space = collector.space_width(&style);
                 collector.push_run(" ", &style, space);
             }
-            collector.inline_box = Some(InlineBox {
-                color,
-                alpha: style.background_alpha,
-                padding_top: style.padding_top_pt(),
-                padding_bottom: style.padding_bottom_pt(),
-            });
-            Some((style.padding_left_pt(), style.padding_right_pt()))
-        }
-        _ => {
-            if is_block {
-                collector.inline_box = None;
+            if margins.0 > 0.0 {
+                collector.push_run("", &style, margins.0);
             }
-            None
+            if boxed {
+                // An empty box (a legend swatch) is exactly as tall as its `height`.
+                let height = style.height_pt().filter(|_| empty);
+                collector.inline_box = Some(InlineBox {
+                    color: style.background.unwrap_or_default(),
+                    alpha: if style.background.is_some() { style.color_alpha.min(style.background_alpha) } else { 0.0 },
+                    padding_top: height.map_or(style.padding_top_pt(), |height| height - style.font_size * 1.1),
+                    padding_bottom: if height.is_some() { 0.0 } else { style.padding_bottom_pt() },
+                    top_border,
+                });
+            }
+            if left > 0.0 {
+                collector.push_run("", &style, left);
+            }
+            inline_edges = Some((right, margins.1));
         }
-    };
-    if let Some((left, _)) = inline_padding
-        && left > 0.0
-    {
-        collector.push_run("", &style, left);
     }
     let previous_struct_role = collector.struct_role;
     collector.struct_role = match heading_level(tag) {
@@ -4739,12 +4794,17 @@ fn walk_element(
         collector.push_text(content, &after_style);
     }
 
-    if let Some((_, right)) = inline_padding
+    if let Some((right, _)) = inline_edges
         && right > 0.0
     {
         collector.push_run("", &style, right);
     }
     collector.inline_box = previous_inline_box;
+    if let Some((_, margin)) = inline_edges
+        && margin > 0.0
+    {
+        collector.push_run("", &style, margin);
+    }
 
     if is_block {
         collector.end_block(&style);
@@ -4974,7 +5034,9 @@ fn emit_prepared_row(
             effects: Vec::new(),
             box_extend: [0.0; 2],
         };
+        let enclosing_border = collector.block.border.take();
         collector.push_line(box_line);
+        collector.block.border = enclosing_border;
 
         for line in &cell.lines {
             let mut line = line.clone();
@@ -5372,7 +5434,14 @@ fn layout_table<'a>(
                 .collect::<Vec<_>>()
         }
     };
-    let table_space = style.margin_top_pt();
+    // The margin, border and padding still pending from the blocks around the table go above it.
+    // Left pending, they would move to the next line of text after the table.
+    let pending = std::mem::take(&mut collector.pending_before);
+    let table_space = if collector.block.border.is_some() || collector.block.padding_top > 0.0 {
+        pending + style.margin_top_pt()
+    } else {
+        collapse_margin(pending, style.margin_top_pt())
+    };
     let header_ptrs = rows
         .iter()
         .filter(|row| {

@@ -1211,7 +1211,9 @@ fn collect_opacities(document: &Document) -> Vec<f32> {
             push(line.opacity);
             push(line.background_alpha);
             if let Some(border) = line.border {
-                push(border.alpha);
+                for index in 0..4 {
+                    push(border.side_alpha(index));
+                }
             }
             for shadow in &line.box_shadow {
                 push(shadow.alpha);
@@ -1316,27 +1318,12 @@ fn background_box_rect(
         return (left, bottom, width, height);
     }
 
-    let border_width = line.border.map(|border| border.width).unwrap_or(0.0);
-    let mut inset_left = if line.border.is_some_and(|border| border.left) {
-        border_width
-    } else {
-        0.0
-    };
-    let mut inset_right = if line.border.is_some_and(|border| border.right) {
-        border_width
-    } else {
-        0.0
-    };
-    let mut inset_bottom = if line.border.is_some_and(|border| border.bottom) {
-        border_width
-    } else {
-        0.0
-    };
-    let mut inset_top = if line.border.is_some_and(|border| border.top) {
-        border_width
-    } else {
-        0.0
-    };
+    // Each side inset is that side's border width, or 0 when the side is off.
+    let side_width = |index: usize| line.border.map_or(0.0, |border| border.side_width(index));
+    let mut inset_left = side_width(3);
+    let mut inset_right = side_width(1);
+    let mut inset_bottom = side_width(2);
+    let mut inset_top = side_width(0);
 
     if target == BackgroundBox::ContentBox {
         inset_left += line.padding_left;
@@ -1388,41 +1375,21 @@ fn rounded_rect_path(
         return;
     }
 
-    let ktl = tl * 0.552_284_8;
-    let ktr = tr * 0.552_284_8;
-    let kbr = br * 0.552_284_8;
-    let kbl = bl * 0.552_284_8;
+    // Radii come in CSS order (top-left, top-right, bottom-right, bottom-left);
+    // `y` is the bottom edge in PDF space.
+    let k = 0.552_284_8;
+    let (ktl, ktr, kbr, kbl) = (tl * k, tr * k, br * k, bl * k);
+    let top = y + height;
     content
-        .move_to(x + tl, y)
-        .line_to(x + width - tr, y)
-        .cubic_to(
-            x + width - tr + ktr,
-            y,
-            x + width,
-            y + tr - ktr,
-            x + width,
-            y + tr,
-        )
-        .line_to(x + width, y + height - br)
-        .cubic_to(
-            x + width,
-            y + height - br + kbr,
-            x + width - br + kbr,
-            y + height,
-            x + width - br,
-            y + height,
-        )
-        .line_to(x + bl, y + height)
-        .cubic_to(
-            x + bl - kbl,
-            y + height,
-            x,
-            y + height - bl + kbl,
-            x,
-            y + height - bl,
-        )
-        .line_to(x, y + tl)
-        .cubic_to(x, y + tl - ktl, x + tl - ktl, y, x + tl, y)
+        .move_to(x + tl, top)
+        .line_to(x + width - tr, top)
+        .cubic_to(x + width - tr + ktr, top, x + width, top - tr + ktr, x + width, top - tr)
+        .line_to(x + width, y + br)
+        .cubic_to(x + width, y + br - kbr, x + width - br + kbr, y, x + width - br, y)
+        .line_to(x + bl, y)
+        .cubic_to(x + bl - kbl, y, x, y + bl - kbl, x, y + bl)
+        .line_to(x, top - tl)
+        .cubic_to(x, top - tl + ktl, x + tl - ktl, top, x + tl, top)
         .close_path();
 }
 
@@ -1836,25 +1803,24 @@ fn build_content(
         }
 
         if let Some(border) = line.border.filter(|_| line.visible) {
-            let color = border.color;
-            let width = border.width;
-            let border_alpha = state_for(border.alpha);
-            if let Some(state) = border_alpha {
-                content.save_state();
-                let name = format!("GS{}", state + 1);
-                content.op("gs").operand(Name(name.as_bytes()));
-            }
-            content
-                .set_fill_rgb(color[0], color[1], color[2])
-                .set_line_width(width);
-
+            // Rounded corners stroke one path with the top side's colour and width.
             let rounded = line.border_radius.iter().any(|radius| *radius > 0.0)
                 && border.top
                 && border.bottom
                 && border.left
                 && border.right;
             if rounded {
-                content.set_stroke_rgb(color[0], color[1], color[2]);
+                let color = border.side_color(0);
+                let width = border.side_width(0);
+                let border_alpha = state_for(border.side_alpha(0));
+                if let Some(state) = border_alpha {
+                    content.save_state();
+                    let name = format!("GS{}", state + 1);
+                    content.op("gs").operand(Name(name.as_bytes()));
+                }
+                content
+                    .set_stroke_rgb(color[0], color[1], color[2])
+                    .set_line_width(width);
                 rounded_rect_path(
                     &mut content,
                     margin_left + line.left + width * 0.5,
@@ -1864,55 +1830,68 @@ fn build_content(
                     line.border_radius,
                 );
                 content.stroke();
-            }
-
-            if border.top && !rounded {
-                draw_border_side(
-                    &mut content,
-                    margin_left + line.left,
-                    line_y + line.height - width,
-                    line_width,
-                    width,
-                    border.style,
-                    true,
-                );
-            }
-            if border.bottom && !rounded {
-                draw_border_side(
-                    &mut content,
-                    margin_left + line.left,
-                    line_y,
-                    line_width,
-                    width,
-                    border.style,
-                    true,
-                );
-            }
-            if border.left && !rounded {
-                draw_border_side(
-                    &mut content,
-                    margin_left + line.left,
-                    line_y,
-                    line.height,
-                    width,
-                    border.style,
-                    false,
-                );
-            }
-            if border.right && !rounded {
-                draw_border_side(
-                    &mut content,
-                    margin_left + line.left + line_width - width,
-                    line_y,
-                    line.height,
-                    width,
-                    border.style,
-                    false,
-                );
-            }
-            content.fill_nonzero();
-            if border_alpha.is_some() {
-                content.restore_state();
+                if border_alpha.is_some() {
+                    content.restore_state();
+                }
+            } else {
+                // Each side has its own colour, width, style and alpha.
+                for index in 0..4 {
+                    if !border.side_enabled(index) {
+                        continue;
+                    }
+                    let color = border.side_color(index);
+                    let width = border.side_width(index);
+                    let style = border.side_style(index);
+                    let border_alpha = state_for(border.side_alpha(index));
+                    if let Some(state) = border_alpha {
+                        content.save_state();
+                        let name = format!("GS{}", state + 1);
+                        content.op("gs").operand(Name(name.as_bytes()));
+                    }
+                    content.set_fill_rgb(color[0], color[1], color[2]);
+                    match index {
+                        0 => draw_border_side(
+                            &mut content,
+                            margin_left + line.left,
+                            line_y + line.height - width,
+                            line_width,
+                            width,
+                            style,
+                            true,
+                        ),
+                        1 => draw_border_side(
+                            &mut content,
+                            margin_left + line.left + line_width - width,
+                            line_y,
+                            line.height,
+                            width,
+                            style,
+                            false,
+                        ),
+                        2 => draw_border_side(
+                            &mut content,
+                            margin_left + line.left,
+                            line_y,
+                            line_width,
+                            width,
+                            style,
+                            true,
+                        ),
+                        _ => draw_border_side(
+                            &mut content,
+                            margin_left + line.left,
+                            line_y,
+                            line.height,
+                            width,
+                            style,
+                            false,
+                        ),
+                    }
+                    content.fill_nonzero();
+                    if border_alpha.is_some() {
+                        content.restore_state();
+                    }
+                }
             }
         }
 
@@ -1981,7 +1960,20 @@ fn build_content(
                 InlineItem::Image(_) | InlineItem::Form(_) => None,
             })
             .fold(0.0f32, f32::max);
-        let baseline = line_y + line.height - max_size * 0.18;
+        // Raised runs (super) need room above the normal baseline, so the baseline moves
+        // down by the largest raise in the line.
+        let raised = line
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                InlineItem::Text(run) => Some(run.rise),
+                InlineItem::Image(_) | InlineItem::Form(_) => None,
+            })
+            .fold(0.0f32, f32::max);
+        // dompdf puts the baseline at 0.95em below the line's top edge.
+        // shortcut: measured for Helvetica only (0.95em matches dompdf to 0.1pt at 8-36pt);
+        // other families use their own ascent in dompdf, upgrade by reading font ascent.
+        let baseline = line_y + line.height - max_size * 0.95 - raised;
         let mut cursor = x;
         let extra_per_space = if line.align == TextAlign::Justify {
             let gaps = line

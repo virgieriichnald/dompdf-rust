@@ -1063,7 +1063,7 @@ fn preserves_preformatted_whitespace_and_letter_spacing() {
 
 #[test]
 fn embeds_bold_face_for_bold_text() {
-    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../lib/fonts");
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
     let pdf = html2pdf_rs::render_html_with_base(
         "<style>@font-face{font-family:F;src:url('DejaVuSans.ttf');}\
          @font-face{font-family:F;src:url('DejaVuSans-Bold.ttf');font-weight:bold;}\
@@ -1077,7 +1077,7 @@ fn embeds_bold_face_for_bold_text() {
 
 #[test]
 fn embeds_ttf_font() {
-    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../lib/fonts");
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
     let pdf = html2pdf_rs::render_html_with_base(
         "<style>@font-face{font-family:DejaVu;src:url('DejaVuSans.ttf');}\
          p{font-family:DejaVu}</style><p>Halo Unicode</p>",
@@ -1191,7 +1191,7 @@ fn embeds_woff2_font() {
     use std::fs;
 
     let source =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../lib/fonts/DejaVuSans.ttf");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts/DejaVuSans.ttf");
     let ttf = fs::read(source).unwrap();
     let woff2 = make_test_woff2(&ttf);
     let directory = std::env::temp_dir().join(format!("html2pdf-rs-woff2-{}", std::process::id()));
@@ -2166,7 +2166,7 @@ fn writes_tagged_pdf_structure() {
 fn embeds_woff_font() {
     use std::fs;
 
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../lib/fonts");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
     let woff = encode_woff1(&fs::read(source.join("DejaVuSans.ttf")).unwrap());
     let directory = std::env::temp_dir().join(format!("html2pdf-rs-woff-{}", std::process::id()));
     fs::create_dir_all(&directory).unwrap();
@@ -2371,4 +2371,195 @@ fn debug_layout_draws_extra_boxes() {
         &html2pdf_rs::Options::default().debug_layout(),
     );
     assert_ne!(plain, debug);
+}
+
+#[test]
+fn pre_line_collapses_spaces_and_keeps_newlines() {
+    let pdf = html2pdf_rs::render_html("<p style=\"white-space:pre-line\">a    b\nc</p>");
+    let raw = String::from_utf8_lossy(&pdf);
+    assert_eq!(raw.matches("( ) Tj").count(), 1);
+    assert!(raw.contains("(c) Tj"));
+}
+
+#[test]
+fn pre_wrap_keeps_spaces() {
+    let pdf = html2pdf_rs::render_html("<p style=\"white-space:pre-wrap\">a    b</p>");
+    let raw = String::from_utf8_lossy(&pdf);
+    assert_eq!(raw.matches("( ) Tj").count(), 4);
+}
+
+#[test]
+fn currentcolor_border_uses_text_colour() {
+    let pdf = html2pdf_rs::render_html(
+        "<p style=\"color:red;border:1px solid currentcolor\">X</p>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.matches("1 0 0 rg").count() >= 2);
+}
+
+#[test]
+fn per_side_border_colours_are_drawn() {
+    let pdf = html2pdf_rs::render_html(
+        "<div style=\"border-width:1px;border-style:solid;border-top-color:red;border-bottom-color:blue\">X</div>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("1 0 0 rg"));
+    assert!(raw.contains("0 0 1 rg"));
+}
+
+#[test]
+fn border_width_and_colour_accept_one_to_four_values() {
+    use html2pdf_rs::css::{Style, style_for};
+    use scraper::{Element, Html};
+
+    let document = Html::parse_fragment(
+        "<div style=\"border-style:solid;border-width:1px 5px;border-color:red blue\">X</div>",
+    );
+    let element = document.root_element().first_element_child().unwrap();
+    let border = style_for(&element, &Style::default(), &[]).border.unwrap();
+    assert!((border.side_width(0) - 0.75).abs() < 0.001);
+    assert!((border.side_width(1) - 3.75).abs() < 0.001);
+    assert_eq!(border.side_color(0), [1.0, 0.0, 0.0]);
+    assert_eq!(border.side_color(1), [0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn bordered_block_draws_top_and_bottom_once() {
+    let pdf = html2pdf_rs::render_html(
+        "<div style=\"width:60px;border:2px solid red\">lorem ipsum dolor sit amet consectetur</div>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    // One rect per line for each side edge, plus one top and one bottom for the block.
+    let mut ys: Vec<i64> = text_matrices(&raw).iter().map(|(_, y)| (*y * 10.0) as i64).collect();
+    ys.sort();
+    ys.dedup();
+    let lines = ys.len();
+    assert!(lines > 1, "text should wrap");
+    assert_eq!(pdf_rects(&raw).len(), 2 * lines + 2);
+}
+
+#[test]
+fn decimal_leading_zero_pads_markers() {
+    let pdf = html2pdf_rs::render_html(
+        "<ol style=\"list-style-type:decimal-leading-zero\"><li>a</li></ol>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("(01"));
+}
+
+#[test]
+fn greek_markers_use_greek_letters() {
+    let pdf = html2pdf_rs::render_html(
+        "<ol style=\"list-style-type:lower-greek;font-family:'DejaVu Sans'\"><li>a</li></ol>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("/FontFile2"));
+    assert!(!raw.contains("(1"));
+}
+
+#[test]
+fn dejavu_sans_renders_unicode_without_a_font_file() {
+    let pdf = html2pdf_rs::render_html("<p style=\"font-family:'DejaVu Sans'\">שלום</p>");
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("/FontFile2"));
+    assert!(!raw.contains("(????)"));
+}
+
+#[test]
+fn table_honours_left_margin() {
+    let plain = html2pdf_rs::render_html("<table><tr><td>X</td></tr></table>");
+    let shifted = html2pdf_rs::render_html(
+        "<table style=\"margin-left:50px\"><tr><td>X</td></tr></table>",
+    );
+    let plain_x = text_matrices(&String::from_utf8_lossy(&plain)).last().unwrap().0;
+    let shifted_x = text_matrices(&String::from_utf8_lossy(&shifted)).last().unwrap().0;
+    // 50px is 37.5pt; the margin must be applied once, not twice.
+    assert!((shifted_x - plain_x - 37.5).abs() < 0.1, "shift was {}", shifted_x - plain_x);
+}
+
+#[test]
+fn superscript_grows_its_line() {
+    let plain = html2pdf_rs::render_html("<p>x</p><p>z</p>");
+    let raised = html2pdf_rs::render_html("<p>x<sup>y</sup></p><p>z</p>");
+    let plain_y = text_matrices(&String::from_utf8_lossy(&plain)).last().unwrap().1;
+    let raised_y = text_matrices(&String::from_utf8_lossy(&raised)).last().unwrap().1;
+    assert!(raised_y < plain_y - 1.0, "plain {plain_y}, raised {raised_y}");
+}
+
+#[test]
+fn fixed_elements_repeat_on_every_page() {
+    let body = "<p>line</p>".repeat(120);
+    let pdf = html2pdf_rs::render_html(&format!(
+        "<div style=\"position:fixed;top:0;left:0\">F</div>{body}"
+    ));
+    let raw = String::from_utf8_lossy(&pdf);
+    let pages = page_count(&raw);
+    assert!(pages >= 2, "pages {pages}");
+    assert_eq!(raw.matches("(F) Tj").count(), pages);
+}
+
+#[test]
+fn no_open_quote_emits_nothing() {
+    let pdf = html2pdf_rs::render_html(
+        "<style>p::before{content:no-open-quote \"A\"}</style><p>B</p>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("(A) Tj"));
+    assert!(!raw.contains("no-open"));
+}
+
+#[test]
+fn no_close_quote_emits_nothing() {
+    let pdf = html2pdf_rs::render_html(
+        "<style>p::after{content:\"A\" no-close-quote}</style><p>B</p>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("(A) Tj"));
+    assert!(!raw.contains("no-close"));
+}
+
+#[test]
+fn per_corner_radius_draws_curves() {
+    let plain = html2pdf_rs::render_html(
+        "<div style=\"border:1px solid red;width:100px\">X</div>",
+    );
+    let rounded = html2pdf_rs::render_html(
+        "<div style=\"border:1px solid red;width:100px;border-top-left-radius:10px\">X</div>",
+    );
+    let plain = String::from_utf8_lossy(&plain).matches(" c\n").count();
+    let rounded_raw = String::from_utf8_lossy(&rounded).to_string();
+    let rounded_count = rounded_raw.matches(" c\n").count();
+    assert!(rounded_count > plain, "plain {plain}, rounded {rounded_count}");
+    // The rounded path starts at (left + radius, top). Only the top-left corner is
+    // rounded, so a curve must end on that same top edge at that same x.
+    let start = rounded_raw.lines().find(|line| line.ends_with(" m")).unwrap();
+    let mut parts = start.split_whitespace();
+    let (x, y) = (parts.next().unwrap(), parts.next().unwrap());
+    assert!(
+        rounded_raw.lines().any(|line| line.ends_with(&format!(" {x} {y} c"))),
+        "no curve at the top-left corner"
+    );
+}
+
+#[test]
+fn inset_shorthand_sets_all_offsets() {
+    use html2pdf_rs::css::{Style, style_for};
+    use scraper::{Element, Html};
+
+    let document = Html::parse_fragment("<div style=\"position:absolute;inset:10px 20px\">X</div>");
+    let element = document.root_element().first_element_child().unwrap();
+    let style = style_for(&element, &Style::default(), &[]);
+    assert!(style.offset_top.is_some() && style.offset_bottom.is_some());
+    assert!(style.offset_left.is_some() && style.offset_right.is_some());
+    assert_eq!(format!("{:?}", style.offset_top), format!("{:?}", style.offset_bottom));
+    assert_eq!(format!("{:?}", style.offset_left), format!("{:?}", style.offset_right));
+}
+
+#[test]
+fn baseline_sits_0_95em_below_line_top_like_dompdf() {
+    // dompdf (measured): A4 top 787.89 minus 54pt margin, 12pt text baseline at 776.485.
+    let pdf = html2pdf_rs::render_html("<p style=\"margin:0;font-size:12pt\">Hg</p>");
+    let raw = String::from_utf8_lossy(&pdf);
+    let (_, y) = *text_matrices(&raw).first().unwrap();
+    assert!((y - 776.49).abs() < 0.1, "baseline was {y}");
 }

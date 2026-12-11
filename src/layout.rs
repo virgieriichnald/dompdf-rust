@@ -9,7 +9,7 @@ use unicode_bidi::{BidiInfo, Level};
 
 use crate::css::{
     BackgroundAttachment, BackgroundBox, BackgroundRepeat, BackgroundSize, BorderCollapse,
-    BorderSpec, BorderStyle, BoxShadow, BreakInside, CaptionSide, Clear, CounterStyle,
+    BorderEdge, BorderSpec, BorderStyle, BoxShadow, BreakInside, CaptionSide, Clear, CounterStyle,
     CounterSystem, Display, EmptyCells, Float, FontFace, Length, ListStyle, MediaContext,
     OutlineSpec, PageBreak, PageRules, Position, PseudoElement, Rule, Style, TableLayout,
     TextAlign, TextTransform, TransformOp, VerticalAlign, WhiteSpace, WordBreak,
@@ -21,23 +21,23 @@ use crate::{Options, PageTextLocation, ResourcePolicy, read_bytes};
 
 const SOFT_HYPHEN: char = '\u{AD}';
 /// dompdf's placeholder for images that cannot be loaded.
-const BROKEN_IMAGE_PNG: &[u8] = include_bytes!("../../lib/res/broken_image.png");
+const BROKEN_IMAGE_PNG: &[u8] = include_bytes!("../assets/res/broken_image.png");
 /// Lowercase letters in `font-variant: small-caps` render at this fraction of the font size.
 const SMALL_CAPS_SCALE: f32 = 0.8;
-const AFM_HELVETICA_REGULAR: &str = include_str!("../../lib/fonts/Helvetica.afm");
-const AFM_HELVETICA_BOLD: &str = include_str!("../../lib/fonts/Helvetica-Bold.afm");
-const AFM_HELVETICA_OBLIQUE: &str = include_str!("../../lib/fonts/Helvetica-Oblique.afm");
-const AFM_HELVETICA_BOLD_OBLIQUE: &str = include_str!("../../lib/fonts/Helvetica-BoldOblique.afm");
-const AFM_TIMES_REGULAR: &str = include_str!("../../lib/fonts/Times-Roman.afm");
-const AFM_TIMES_BOLD: &str = include_str!("../../lib/fonts/Times-Bold.afm");
-const AFM_TIMES_OBLIQUE: &str = include_str!("../../lib/fonts/Times-Italic.afm");
-const AFM_TIMES_BOLD_OBLIQUE: &str = include_str!("../../lib/fonts/Times-BoldItalic.afm");
-const AFM_COURIER_REGULAR: &str = include_str!("../../lib/fonts/Courier.afm");
-const AFM_COURIER_BOLD: &str = include_str!("../../lib/fonts/Courier-Bold.afm");
-const AFM_COURIER_OBLIQUE: &str = include_str!("../../lib/fonts/Courier-Oblique.afm");
-const AFM_COURIER_BOLD_OBLIQUE: &str = include_str!("../../lib/fonts/Courier-BoldOblique.afm");
-const AFM_SYMBOL: &str = include_str!("../../lib/fonts/Symbol.afm");
-const AFM_ZAPF_DINGBATS: &str = include_str!("../../lib/fonts/ZapfDingbats.afm");
+const AFM_HELVETICA_REGULAR: &str = include_str!("../assets/fonts/Helvetica.afm");
+const AFM_HELVETICA_BOLD: &str = include_str!("../assets/fonts/Helvetica-Bold.afm");
+const AFM_HELVETICA_OBLIQUE: &str = include_str!("../assets/fonts/Helvetica-Oblique.afm");
+const AFM_HELVETICA_BOLD_OBLIQUE: &str = include_str!("../assets/fonts/Helvetica-BoldOblique.afm");
+const AFM_TIMES_REGULAR: &str = include_str!("../assets/fonts/Times-Roman.afm");
+const AFM_TIMES_BOLD: &str = include_str!("../assets/fonts/Times-Bold.afm");
+const AFM_TIMES_OBLIQUE: &str = include_str!("../assets/fonts/Times-Italic.afm");
+const AFM_TIMES_BOLD_OBLIQUE: &str = include_str!("../assets/fonts/Times-BoldItalic.afm");
+const AFM_COURIER_REGULAR: &str = include_str!("../assets/fonts/Courier.afm");
+const AFM_COURIER_BOLD: &str = include_str!("../assets/fonts/Courier-Bold.afm");
+const AFM_COURIER_OBLIQUE: &str = include_str!("../assets/fonts/Courier-Oblique.afm");
+const AFM_COURIER_BOLD_OBLIQUE: &str = include_str!("../assets/fonts/Courier-BoldOblique.afm");
+const AFM_SYMBOL: &str = include_str!("../assets/fonts/Symbol.afm");
+const AFM_ZAPF_DINGBATS: &str = include_str!("../assets/fonts/ZapfDingbats.afm");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BuiltinFamily {
@@ -651,12 +651,7 @@ fn combined_page_break(previous_after: PageBreak, before: PageBreak) -> PageBrea
 /// draw a border count.
 fn border_widths(style: &Style) -> [f32; 4] {
     match style.border {
-        Some(border) => [
-            if border.top { border.width } else { 0.0 },
-            if border.right { border.width } else { 0.0 },
-            if border.bottom { border.width } else { 0.0 },
-            if border.left { border.width } else { 0.0 },
-        ],
+        Some(border) => [0, 1, 2, 3].map(|index| border.side_width(index)),
         None => [0.0; 4],
     }
 }
@@ -1043,6 +1038,12 @@ impl Document {
         );
         collector.flush_line();
         collector.flush_pending_after();
+        // A fixed element repeats on every page after the one it was laid out on.
+        for (origin, overlays) in std::mem::take(&mut collector.fixed_overlays) {
+            for index in origin + 1..collector.pages.len() {
+                collector.pages[index].overlays.extend(overlays.iter().cloned());
+            }
+        }
 
         Document {
             pages: collector.pages,
@@ -1472,6 +1473,9 @@ fn small_caps_pieces(word: &str, style: &Style) -> Vec<(String, Style)> {
 
 struct Collector {
     pages: Vec<Page>,
+    /// `position: fixed` overlays with the index of the page they were laid out on.
+    /// They are copied to every later page when the document is finished.
+    fixed_overlays: Vec<(usize, Vec<Overlay>)>,
     anchors: Vec<Anchor>,
     bookmarks: Vec<Bookmark>,
     current: Vec<InlineItem>,
@@ -1536,6 +1540,7 @@ impl Collector {
                 overlays: Vec::new(),
                 geometry,
             }],
+            fixed_overlays: Vec::new(),
             anchors: Vec::new(),
             bookmarks: Vec::new(),
             current: Vec::new(),
@@ -1744,8 +1749,8 @@ impl Collector {
                 .block
                 .border
                 .map(|border| {
-                    (if border.left { border.width } else { 0.0 })
-                        + (if border.right { border.width } else { 0.0 })
+                    (border.side_width(3))
+                        + (border.side_width(1))
                 })
                 .unwrap_or(0.0);
             let padding_extra = self.block.padding_left + self.block.padding_right + border_extra;
@@ -1979,11 +1984,11 @@ impl Collector {
         let no_top_border = !style
             .border
             .as_ref()
-            .is_some_and(|border| border.top && border.width > 0.0);
+            .is_some_and(|border| border.side_width(0) > 0.0);
         let no_bottom_border = !style
             .border
             .as_ref()
-            .is_some_and(|border| border.bottom && border.width > 0.0);
+            .is_some_and(|border| border.side_width(2) > 0.0);
         self.block.margin_top = used_top;
         self.block.margin_bottom = 0.0;
         self.block.top_collapsible = in_flow && style.padding_top_pt() == 0.0 && no_top_border;
@@ -2016,6 +2021,7 @@ impl Collector {
         if bottom_extra > 0.0 {
             self.cursor += bottom_extra;
         }
+        self.trim_block_border_edges(style);
         self.apply_block_effects(style);
         let margin = style.margin_bottom_pt();
         if self.block.bottom_collapsible {
@@ -2043,6 +2049,36 @@ impl Collector {
         if let Some((x, y)) = self.offset_stack.pop() {
             self.offset_x = x;
             self.offset_y = y;
+        }
+    }
+
+    /// A block border is one box, so only the block's first line draws its top edge and
+    /// only its last line draws its bottom edge. Lines in between keep the side borders.
+    fn trim_block_border_edges(&mut self, style: &Style) {
+        let Some(border) = style.border else {
+            return;
+        };
+        let (start_page, start_line) = self.block.start;
+        let mut bordered: Vec<(usize, usize)> = Vec::new();
+        for (page_index, page) in self.pages.iter().enumerate().skip(start_page) {
+            let skip = if page_index == start_page { start_line } else { 0 };
+            for (line_index, line) in page.lines.iter().enumerate().skip(skip) {
+                if line.border == Some(border) {
+                    bordered.push((page_index, line_index));
+                }
+            }
+        }
+        let count = bordered.len();
+        for (index, (page_index, line_index)) in bordered.into_iter().enumerate() {
+            let line = &mut self.pages[page_index].lines[line_index];
+            if let Some(line_border) = line.border.as_mut() {
+                if index != 0 {
+                    line_border.top = false;
+                }
+                if index + 1 != count {
+                    line_border.bottom = false;
+                }
+            }
         }
     }
 
@@ -2202,13 +2238,26 @@ impl Collector {
     }
 
     fn push_text(&mut self, text: &str, style: &Style) {
+        self.ensure_bundled_font(&style.font_family);
         let transformed = self.transform_text(text, style);
         let text = transformed.as_str();
-        if style.white_space == WhiteSpace::Pre {
-            self.push_text_pre(text, style);
-            return;
+        match style.white_space {
+            WhiteSpace::Pre => self.push_text_pre(text, style),
+            WhiteSpace::PreWrap => self.push_text_pre_wrap(text, style),
+            WhiteSpace::PreLine => {
+                // Newlines break the line; spaces collapse as in normal text.
+                for (index, segment) in text.split('\n').enumerate() {
+                    if index > 0 {
+                        self.flush_line();
+                    }
+                    self.push_text_words(segment, style);
+                }
+            }
+            WhiteSpace::Normal | WhiteSpace::Nowrap => self.push_text_words(text, style),
         }
+    }
 
+    fn push_text_words(&mut self, text: &str, style: &Style) {
         let space_width = self.space_width(style);
         let wrap = style.white_space != WhiteSpace::Nowrap;
 
@@ -2365,6 +2414,35 @@ impl Collector {
         }
     }
 
+    /// `white-space: pre-wrap`: spaces and newlines are kept, and lines wrap at word ends.
+    fn push_text_pre_wrap(&mut self, text: &str, style: &Style) {
+        let space_width = self.space_width(style);
+        let line_height = style.font_size * style.line_height;
+        for (index, segment) in text.split('\n').enumerate() {
+            if index > 0 {
+                self.flush_line();
+            }
+            let segment = segment.replace('\t', " ");
+            for (word_index, word) in segment.split(' ').enumerate() {
+                if word_index > 0 {
+                    self.prepare_line(line_height);
+                    self.push_run(" ", style, space_width);
+                }
+                if word.is_empty() {
+                    continue;
+                }
+                let width = self.text_width(word, style);
+                self.prepare_line(line_height);
+                if !self.current.is_empty() && self.width + width > self.line_max_width {
+                    self.flush_line();
+                    self.prepare_line(line_height);
+                }
+                self.push_run(word, style, width);
+            }
+        }
+        self.height = self.height.max(line_height);
+    }
+
     fn push_text_pre(&mut self, text: &str, style: &Style) {
         let transformed = self.transform_text(text, style);
         let text = transformed.as_str();
@@ -2414,6 +2492,10 @@ impl Collector {
             rise: style.baseline_shift,
             visible: !style.visibility_hidden,
         }));
+        // A raised or lowered run needs room, so the line grows by its rise.
+        self.height = self
+            .height
+            .max(style.font_size * style.line_height + style.baseline_shift.abs());
         self.width += width;
     }
 
@@ -2541,6 +2623,36 @@ impl Collector {
             .height
             .max(height)
             .max(style.font_size * style.line_height);
+    }
+
+    /// Loads the bundled DejaVu Sans family the first time text asks for it, so
+    /// `font-family: "DejaVu Sans"` works without a font file. Other families are not bundled.
+    fn ensure_bundled_font(&mut self, family: &str) {
+        let first = family
+            .split(',')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .trim_matches(['"', '\'']);
+        if !first.eq_ignore_ascii_case("DejaVu Sans")
+            || self
+                .fonts
+                .iter()
+                .any(|font| font.family.eq_ignore_ascii_case("DejaVu Sans"))
+        {
+            return;
+        }
+        let variants = [
+            (false, false, PDFA_FONT_BYTES),
+            (true, false, DEJAVU_SANS_BOLD),
+            (false, true, DEJAVU_SANS_OBLIQUE),
+            (true, true, DEJAVU_SANS_BOLD_OBLIQUE),
+        ];
+        for (bold, italic, bytes) in variants {
+            if let Some(font) = load_font("DejaVu Sans", bytes, bold, italic) {
+                self.fonts.push(font);
+            }
+        }
     }
 
     fn load_pdf_a_fonts(&mut self) {
@@ -3626,7 +3738,10 @@ mod tag {
     pub const HEAD: u32 = u32::from_be_bytes(*b"head");
 }
 
-const PDFA_FONT_BYTES: &[u8] = include_bytes!("../../lib/fonts/DejaVuSans.ttf");
+const PDFA_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/DejaVuSans.ttf");
+const DEJAVU_SANS_BOLD: &[u8] = include_bytes!("../assets/fonts/DejaVuSans-Bold.ttf");
+const DEJAVU_SANS_OBLIQUE: &[u8] = include_bytes!("../assets/fonts/DejaVuSans-Oblique.ttf");
+const DEJAVU_SANS_BOLD_OBLIQUE: &[u8] = include_bytes!("../assets/fonts/DejaVuSans-BoldOblique.ttf");
 
 pub(crate) fn load_pdf_a_font(bold: bool, italic: bool) -> Option<EmbeddedFont> {
     load_font("DejaVuSans", PDFA_FONT_BYTES, bold, italic)
@@ -3731,6 +3846,17 @@ fn collect_links(items: &[InlineItem]) -> Vec<LinkRect> {
     links
 }
 
+/// Greek letter for `lower-greek`/`upper-greek`. Values past the 24th letter fall back to digits.
+fn greek_letter(value: i64, upper: bool) -> String {
+    const LOWER: &str = "αβγδεζηθικλμνξοπρστυφχψω";
+    const UPPER: &str = "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ";
+    let letters = if upper { UPPER } else { LOWER };
+    match usize::try_from(value).ok().and_then(|n| n.checked_sub(1)).and_then(|i| letters.chars().nth(i)) {
+        Some(letter) => letter.to_string(),
+        None => value.to_string(),
+    }
+}
+
 fn list_marker(style: &ListStyle, value: i64, styles: &[CounterStyle]) -> Option<String> {
     let marker = match style {
         ListStyle::Disc => "• ".to_string(),
@@ -3742,6 +3868,9 @@ fn list_marker(style: &ListStyle, value: i64, styles: &[CounterStyle]) -> Option
         ListStyle::UpperAlpha => format!("{}. ", dec2base26(value, false)),
         ListStyle::LowerRoman => format!("{}. ", dec2roman(value).to_ascii_lowercase()),
         ListStyle::UpperRoman => format!("{}. ", dec2roman(value)),
+        ListStyle::DecimalLeadingZero => format!("{value:02}. "),
+        ListStyle::LowerGreek => format!("{}. ", greek_letter(value, false)),
+        ListStyle::UpperGreek => format!("{}. ", greek_letter(value, true)),
         ListStyle::Custom(name) => format_counter_value(value as i32, name, styles),
     };
 
@@ -3974,6 +4103,11 @@ fn resolve_generated_content(
                 output.push_str(value);
             }
             rest = after[end + 1..].trim_start();
+        } else if let Some(after) = rest.strip_prefix("no-open-quote") {
+            // Emits nothing and leaves the nesting depth alone, as dompdf does.
+            rest = after.trim_start();
+        } else if let Some(after) = rest.strip_prefix("no-close-quote") {
+            rest = after.trim_start();
         } else if rest.starts_with("open-quote") {
             if let Some((open, _)) = quotes.get(*quote_depth).or_else(|| quotes.last()) {
                 output.push_str(open);
@@ -4069,6 +4203,7 @@ fn walk(
             right: true,
             bottom: true,
             left: true,
+            edges: [BorderEdge::default(); 4],
         });
     }
 
@@ -4215,7 +4350,12 @@ fn walk(
     }
 
     if style.display == Display::Table {
+        // The table branch returns before start_block, so the table's left margin is
+        // applied here; cells are placed from offset_x.
+        let margin_left = style.margin_left_pt();
+        collector.offset_x += margin_left;
         layout_table(&element, &style, rules, collector, break_before);
+        collector.offset_x -= margin_left;
         collector.link = previous_link;
         return effective_after;
     }
@@ -4622,7 +4762,9 @@ fn layout_table<'a>(
         style.padding_bottom,
         style.padding_left,
     ];
-    let table_width = style.width_pt().unwrap_or(collector.max_width);
+    let table_width = style.width_pt().unwrap_or(
+        (collector.max_width - style.margin_left_pt() - style.margin_right_pt()).max(1.0),
+    );
     let spacing = if style.border_collapse == BorderCollapse::Collapse {
         0.0
     } else {
@@ -4857,6 +4999,9 @@ fn layout_table<'a>(
             collector.max_width = content_width;
             collector.page_height = f32::MAX;
             collector.cursor = 0.0;
+            // Cell lines are laid out from zero and moved to the cell box later, which
+            // already includes the table's offset.
+            let saved_offset_x = std::mem::replace(&mut collector.offset_x, 0.0);
             collector.new_page();
             collector.align = cell_style.text_align;
             collector.pending_before = 0.0;
@@ -4878,6 +5023,7 @@ fn layout_table<'a>(
             }
             collector.flush_line();
             collector.suppress_breaks -= 1;
+            collector.offset_x = saved_offset_x;
 
             let mut lines = collector.pages.pop().expect("cell page").lines;
             for line in &mut lines {
@@ -5068,15 +5214,14 @@ fn layout_overlay<'a>(
         .sum::<f32>();
     let available_width = (saved_max - margin_left - margin_right).max(1.0);
     let border_extra = |border: BorderSpec| {
-        (if border.left { border.width } else { 0.0 })
-            + (if border.right { border.width } else { 0.0 })
+        (border.side_width(3))
+            + (border.side_width(1))
     };
     let border_width = style.border.map(border_extra).unwrap_or(0.0);
     let border_height = style
         .border
         .map(|border| {
-            (if border.top { border.width } else { 0.0 })
-                + (if border.bottom { border.width } else { 0.0 })
+            border.side_width(0) + border.side_width(2)
         })
         .unwrap_or(0.0);
     let box_width = style
@@ -5135,6 +5280,8 @@ fn layout_overlay<'a>(
         .as_deref()
         .and_then(|url| collector.load_image_index(url));
 
+    let page_index = collector.pages.len() - 1;
+    let first_new = collector.pages[page_index].overlays.len();
     let page = collector.pages.last_mut().expect("page exists");
     page.overlays.push(Overlay {
         z: style.z_index,
@@ -5178,7 +5325,7 @@ fn layout_overlay<'a>(
         },
     });
 
-    let overlays = &mut collector.pages.last_mut().expect("page exists").overlays;
+    let overlays = &mut collector.pages[page_index].overlays;
     for mut line in lines {
         line.top += y + padding_top;
         line.left += x + padding_left;
@@ -5187,6 +5334,10 @@ fn layout_overlay<'a>(
             z: style.z_index,
             line,
         });
+    }
+    if style.position == Position::Fixed {
+        let repeated = overlays[first_new..].to_vec();
+        collector.fixed_overlays.push((page_index, repeated));
     }
 
     if let Some(side) = float {

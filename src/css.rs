@@ -114,6 +114,9 @@ pub enum ListStyle {
     UpperAlpha,
     LowerRoman,
     UpperRoman,
+    DecimalLeadingZero,
+    LowerGreek,
+    UpperGreek,
     None,
     Custom(String),
 }
@@ -142,6 +145,8 @@ pub enum WhiteSpace {
     #[default]
     Normal,
     Pre,
+    PreWrap,
+    PreLine,
     Nowrap,
 }
 
@@ -196,6 +201,47 @@ pub struct BorderSpec {
     pub right: bool,
     pub bottom: bool,
     pub left: bool,
+    /// Per-side overrides in top, right, bottom, left order. A `None` field uses the
+    /// shorthand value above.
+    pub edges: [BorderEdge; 4],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BorderEdge {
+    pub width: Option<f32>,
+    pub color: Option<[f32; 3]>,
+    pub alpha: Option<f32>,
+    pub style: Option<BorderStyle>,
+    /// `currentcolor` on this side; resolved to the text colour after the cascade.
+    pub current_color: bool,
+}
+
+impl BorderSpec {
+    /// Whether side `index` (0 top, 1 right, 2 bottom, 3 left) is drawn.
+    pub fn side_enabled(&self, index: usize) -> bool {
+        [self.top, self.right, self.bottom, self.left][index]
+    }
+
+    /// Width of side `index`, or 0 when the side is off.
+    pub fn side_width(&self, index: usize) -> f32 {
+        if self.side_enabled(index) {
+            self.edges[index].width.unwrap_or(self.width)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn side_color(&self, index: usize) -> [f32; 3] {
+        self.edges[index].color.unwrap_or(self.color)
+    }
+
+    pub fn side_alpha(&self, index: usize) -> f32 {
+        self.edges[index].alpha.unwrap_or(self.alpha)
+    }
+
+    pub fn side_style(&self, index: usize) -> BorderStyle {
+        self.edges[index].style.unwrap_or(self.style)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -219,6 +265,89 @@ impl Default for BorderSpec {
             right: true,
             bottom: true,
             left: true,
+            edges: [BorderEdge::default(); 4],
+        }
+    }
+}
+
+/// Expands 1 to 4 CSS box values to top, right, bottom, left.
+fn expand_box_values<T: Copy>(values: &[T]) -> Option<[T; 4]> {
+    Some(match values {
+        [a] => [*a; 4],
+        [a, b] => [*a, *b, *a, *b],
+        [a, b, c] => [*a, *b, *c, *b],
+        [a, b, c, d] => [*a, *b, *c, *d],
+        _ => return None,
+    })
+}
+
+/// A border colour token: `None` for `currentcolor`, otherwise the colour and alpha.
+fn parse_edge_color(token: &str) -> Option<(Option<[f32; 3]>, f32)> {
+    if token.eq_ignore_ascii_case("currentcolor") {
+        return Some((None, 1.0));
+    }
+    parse_color(token).map(|color| (Some(color), parse_color_alpha(token).unwrap_or(1.0)))
+}
+
+/// A border with every side off. Border properties alone do not draw a border.
+fn hidden_border() -> BorderSpec {
+    BorderSpec {
+        top: false,
+        right: false,
+        bottom: false,
+        left: false,
+        ..BorderSpec::default()
+    }
+}
+
+/// Sets one side's style. `none` switches that side off; any other style switches it on.
+fn set_edge_style(border: &mut BorderSpec, index: usize, style: BorderStyle) {
+    border.edges[index].style = Some(style);
+    let enabled = style != BorderStyle::None;
+    match index {
+        0 => border.top = enabled,
+        1 => border.right = enabled,
+        2 => border.bottom = enabled,
+        _ => border.left = enabled,
+    }
+}
+
+/// Splits `border-top-color` and friends into a side index and the property kind.
+fn border_side_property(property: &str) -> Option<(usize, &'static str)> {
+    let (side, kind) = property.strip_prefix("border-")?.split_once('-')?;
+    let index = match side {
+        "top" => 0,
+        "right" => 1,
+        "bottom" => 2,
+        "left" => 3,
+        _ => return None,
+    };
+    let kind = match kind {
+        "color" => "color",
+        "width" => "width",
+        "style" => "style",
+        _ => return None,
+    };
+    Some((index, kind))
+}
+
+/// Sets the colour of the sides in `sides`. `currentcolor` marks them for resolution.
+fn set_edge_colors(border: &mut BorderSpec, sides: [Option<[f32; 3]>; 4], alphas: [f32; 4]) {
+    for index in 0..4 {
+        let edge = &mut border.edges[index];
+        edge.current_color = sides[index].is_none();
+        edge.color = sides[index];
+        edge.alpha = sides[index].map(|_| alphas[index]);
+    }
+}
+
+/// Resolves `currentcolor` borders against the element's text colour.
+fn resolve_current_color(style: &mut Style) {
+    let text_color = style.color;
+    if let Some(border) = style.border.as_mut() {
+        for edge in border.edges.iter_mut().filter(|edge| edge.current_color) {
+            edge.color = Some(text_color);
+            edge.current_color = false;
         }
     }
 }
@@ -739,8 +868,7 @@ impl Style {
         let border = self
             .border
             .map(|border| {
-                (if border.left { border.width } else { 0.0 })
-                    + (if border.right { border.width } else { 0.0 })
+                border.side_width(3) + border.side_width(1)
             })
             .unwrap_or(0.0);
         self.padding_left_pt() + self.padding_right_pt() + border
@@ -750,8 +878,7 @@ impl Style {
         let border = self
             .border
             .map(|border| {
-                (if border.top { border.width } else { 0.0 })
-                    + (if border.bottom { border.width } else { 0.0 })
+                border.side_width(0) + border.side_width(2)
             })
             .unwrap_or(0.0);
         self.padding_top_pt() + self.padding_bottom_pt() + border
@@ -868,7 +995,7 @@ pub struct Rule {
     pub pseudo: PseudoElement,
 }
 
-const UA_CSS: &str = include_str!("../../lib/res/html.css");
+const UA_CSS: &str = include_str!("../assets/res/html.css");
 
 pub fn parse_styles(
     html: &scraper::Html,
@@ -1893,6 +2020,7 @@ pub fn style_for(element: &ElementRef, parent: &Style, rules: &[Rule]) -> Style 
 
     apply_cascaded(&mut style, parent, declarations);
     resolve_baseline_shift(&mut style, parent.font_size);
+    resolve_current_color(&mut style);
     style
 }
 
@@ -1906,6 +2034,7 @@ pub fn pseudo_style_for(
     let declarations = collect_matching_declarations(element, rules, pseudo);
     apply_cascaded(&mut style, parent, declarations);
     resolve_baseline_shift(&mut style, parent.font_size);
+    resolve_current_color(&mut style);
     style
 }
 
@@ -2205,6 +2334,9 @@ fn css_list_style_type(value: &str) -> Option<ListStyle> {
         "upper-alpha" | "upper-latin" => Some(ListStyle::UpperAlpha),
         "lower-roman" => Some(ListStyle::LowerRoman),
         "upper-roman" => Some(ListStyle::UpperRoman),
+        "decimal-leading-zero" => Some(ListStyle::DecimalLeadingZero),
+        "lower-greek" => Some(ListStyle::LowerGreek),
+        "upper-greek" => Some(ListStyle::UpperGreek),
         "none" => Some(ListStyle::None),
         _ => None,
     }
@@ -2237,6 +2369,9 @@ fn list_style_name(style: ListStyle) -> &'static str {
         ListStyle::UpperAlpha => "upper-alpha",
         ListStyle::LowerRoman => "lower-roman",
         ListStyle::UpperRoman => "upper-roman",
+        ListStyle::DecimalLeadingZero => "decimal-leading-zero",
+        ListStyle::LowerGreek => "lower-greek",
+        ListStyle::UpperGreek => "upper-greek",
         ListStyle::None => "none",
         ListStyle::Custom(_) => "disc",
     }
@@ -2556,6 +2691,38 @@ fn apply_style_declarations(
                     style.opacity = alpha.clamp(0.0, 1.0);
                 }
             }
+            "border-top-left-radius"
+            | "border-top-right-radius"
+            | "border-bottom-right-radius"
+            | "border-bottom-left-radius" => {
+                let index = match property {
+                    "border-top-left-radius" => 0,
+                    "border-top-right-radius" => 1,
+                    "border-bottom-right-radius" => 2,
+                    _ => 3,
+                };
+                if let Some(length) =
+                    parse_length_resolved(value, style.font_size, containing_width, style.px_scale)
+                {
+                    style.border_radius[index] = length
+                        .resolve_with_size(style.font_size, containing_width, style.px_scale)
+                        .max(0.0);
+                }
+            }
+            "inset" => {
+                let parsed: Vec<Option<Length>> = tokenize_lengths(value)
+                    .iter()
+                    .map(|token| {
+                        parse_length_resolved(token, parent_size, containing_width, style.px_scale)
+                    })
+                    .collect();
+                if let Some([top, right, bottom, left]) = expand_box_values(&parsed) {
+                    style.offset_top = top;
+                    style.offset_right = right;
+                    style.offset_bottom = bottom;
+                    style.offset_left = left;
+                }
+            }
             "border-radius" => {
                 if let Some(radii) =
                     parse_border_radius(value, style.font_size, containing_width, style.px_scale)
@@ -2716,17 +2883,37 @@ fn apply_style_declarations(
                 }
             }
             "border-color" => {
-                if let Some(color) = parse_color(value) {
-                    let alpha = parse_color_alpha(value).unwrap_or(1.0);
-                    if let Some(border) = style.border.as_mut() {
-                        border.color = color;
-                        border.alpha = alpha;
-                    } else {
-                        style.border = Some(BorderSpec {
-                            color,
-                            alpha,
-                            ..BorderSpec::default()
-                        });
+                let tokens: Vec<&str> = value.split_whitespace().collect();
+                if let Some(colors) = tokens
+                    .iter()
+                    .map(|token| parse_edge_color(token))
+                    .collect::<Option<Vec<_>>>()
+                    && let Some(sides) = expand_box_values(&colors)
+                {
+                    let border = style.border.get_or_insert_with(BorderSpec::default);
+                    if let [(Some(color), alpha)] = colors.as_slice() {
+                        border.color = *color;
+                        border.alpha = *alpha;
+                    }
+                    set_edge_colors(
+                        border,
+                        sides.map(|(color, _)| color),
+                        sides.map(|(_, alpha)| alpha),
+                    );
+                }
+            }
+            "border-width" => {
+                let widths: Option<Vec<f32>> = value
+                    .split_whitespace()
+                    .map(|token| border_width_value(token, style, containing_width))
+                    .collect();
+                if let Some(sides) = widths.as_deref().and_then(expand_box_values) {
+                    let border = style.border.get_or_insert_with(hidden_border);
+                    if let [width] = widths.as_deref().unwrap_or_default() {
+                        border.width = *width;
+                    }
+                    for (edge, width) in border.edges.iter_mut().zip(sides) {
+                        edge.width = Some(width);
                     }
                 }
             }
@@ -2734,9 +2921,12 @@ fn apply_style_declarations(
                 let lower = value.to_ascii_lowercase();
                 if lower.contains("none") || lower.contains("hidden") {
                     style.outline = None;
-                } else if let Some(parsed) =
+                } else if let Some(mut parsed) =
                     parse_outline(value, style.font_size, containing_width, style.px_scale)
                 {
+                    if value.split_whitespace().any(|token| token.eq_ignore_ascii_case("currentcolor")) {
+                        parsed.color = style.color;
+                    }
                     style.outline = Some(parsed);
                 }
             }
@@ -2781,21 +2971,43 @@ fn apply_style_declarations(
                 }
             }
             "border-style" => {
-                if let Some(parsed) = parse_border_style(value) {
-                    if parsed == BorderStyle::None {
-                        if let Some(border) = style.border.as_mut() {
-                            border.top = false;
-                            border.right = false;
-                            border.bottom = false;
-                            border.left = false;
+                let styles: Option<Vec<BorderStyle>> =
+                    value.split_whitespace().map(parse_border_style).collect();
+                if let Some(styles) = styles
+                    && let Some(sides) = expand_box_values(&styles)
+                {
+                    let border = style.border.get_or_insert_with(hidden_border);
+                    if let [single] = styles.as_slice() {
+                        border.style = *single;
+                    }
+                    for (index, side) in sides.iter().enumerate() {
+                        set_edge_style(border, index, *side);
+                    }
+                }
+            }
+            _ if border_side_property(property).is_some() => {
+                if let Some((index, kind)) = border_side_property(property) {
+                    let width = border_width_value(value, style, containing_width);
+                    let border = style.border.get_or_insert_with(hidden_border);
+                    match kind {
+                        "color" => {
+                            if let Some((color, alpha)) = parse_edge_color(value) {
+                                let edge = &mut border.edges[index];
+                                edge.color = color;
+                                edge.alpha = color.map(|_| alpha);
+                                edge.current_color = color.is_none();
+                            }
                         }
-                    } else if let Some(border) = style.border.as_mut() {
-                        border.style = parsed;
-                    } else {
-                        style.border = Some(BorderSpec {
-                            style: parsed,
-                            ..BorderSpec::default()
-                        });
+                        "width" => {
+                            if let Some(width) = width {
+                                border.edges[index].width = Some(width);
+                            }
+                        }
+                        _ => {
+                            if let Some(parsed) = parse_border_style(value) {
+                                set_edge_style(border, index, parsed);
+                            }
+                        }
                     }
                 }
             }
@@ -2956,7 +3168,9 @@ fn apply_style_declarations(
             }
             "white-space" => {
                 style.white_space = match value.trim().to_ascii_lowercase().as_str() {
-                    "pre" | "pre-line" => WhiteSpace::Pre,
+                    "pre" => WhiteSpace::Pre,
+                    "pre-wrap" | "break-spaces" => WhiteSpace::PreWrap,
+                    "pre-line" => WhiteSpace::PreLine,
                     "nowrap" => WhiteSpace::Nowrap,
                     _ => WhiteSpace::Normal,
                 };
@@ -3707,6 +3921,13 @@ fn parse_border(
         }
     }
 
+    let current = input.split_whitespace().any(|token| token.eq_ignore_ascii_case("currentcolor"));
+    let mut edges = [BorderEdge::default(); 4];
+    if current {
+        for (edge, enabled) in edges.iter_mut().zip(sides) {
+            edge.current_color = enabled;
+        }
+    }
     Some(BorderSpec {
         width: width.unwrap_or(1.0),
         color: color.unwrap_or([0.0, 0.0, 0.0]),
@@ -3716,6 +3937,7 @@ fn parse_border(
         right: sides[1],
         bottom: sides[2],
         left: sides[3],
+        edges,
     })
 }
 
@@ -4140,4 +4362,11 @@ fn strip_comments(input: &str) -> String {
     }
 
     output
+}
+
+/// A `border-width` token in pixels-or-points, resolved against the element's font.
+fn border_width_value(token: &str, style: &Style, containing_width: f32) -> Option<f32> {
+    parse_length(token).map(|length| {
+        length.resolve_with_size(style.font_size, containing_width, style.px_scale)
+    })
 }

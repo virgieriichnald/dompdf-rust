@@ -3068,3 +3068,19 @@ fn padding_is_inside_the_border_box() {
 
     assert_eq!(line.box_extend, [15.0, 15.0]);
 }
+
+#[test]
+fn nth_child_stripes_count_per_parent() {
+    // Matched from a once-per-document cache; stripes must still restart in each parent.
+    let rows = |n: usize| (0..n).map(|i| format!("<tr><td>r{i}</td></tr>")).collect::<String>();
+    let pdf = html2pdf_rs::render_html(&format!(
+        "<style>tr:nth-child(even) td{{background:#ff0000}} p:nth-of-type(2){{background:#0000ff}}</style>\
+         <table>{}</table><table>{}</table><div><span>s</span><p>a</p><p>b</p><p>c</p></div>",
+        rows(4),
+        rows(3)
+    ));
+    let raw = raw_pdf(&pdf);
+
+    assert_eq!(raw.matches("1 0 0 rg").count(), 3);
+    assert_eq!(raw.matches("0 0 1 rg").count(), 1);
+}

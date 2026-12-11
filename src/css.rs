@@ -996,6 +996,40 @@ pub struct Rule {
     pub order: usize,
     pub origin: u32,
     pub pseudo: PseudoElement,
+    /// Set only for an nth-type selector: the elements it matches, found in one pass over the tree.
+    /// scraper gives every `matches()` call a fresh nth-index cache, so matching
+    /// `tr:nth-child(even)` row by row recounts all earlier siblings: quadratic in table length
+    /// (5,000 rows: 62% of render time).
+    pub nth_matches: Option<NthMatches>,
+}
+
+/// (tree address, element addresses); keyed by tree so a rule reused on another document is recomputed.
+pub type NthMatches = std::rc::Rc<std::cell::RefCell<Option<(usize, std::collections::HashSet<usize>)>>>;
+
+fn nth_cache_for(selector: &str) -> Option<NthMatches> {
+    let lower = selector.to_ascii_lowercase();
+    ((lower.contains(":nth-") || lower.contains("-of-type")) && !lower.contains(":scope"))
+        .then(Default::default)
+}
+
+fn selector_matches(rule: &Rule, selector: &Selector, element: &ElementRef) -> bool {
+    let Some(nth) = &rule.nth_matches else {
+        return selector.matches(element);
+    };
+    let Some(root) = element.tree().root().children().find_map(ElementRef::wrap) else {
+        return selector.matches(element);
+    };
+    // select() walks descendants only, so the root element itself is matched directly.
+    if root.id() == element.id() {
+        return selector.matches(element);
+    }
+    let tree = element.tree() as *const _ as usize;
+    let mut cached = nth.borrow_mut();
+    if cached.as_ref().is_none_or(|(key, _)| *key != tree) {
+        let found = root.select(selector).map(|found| found.value() as *const _ as usize).collect();
+        *cached = Some((tree, found));
+    }
+    cached.as_ref().unwrap().1.contains(&(element.value() as *const _ as usize))
 }
 
 const UA_CSS: &str = include_str!("../assets/res/html.css");
@@ -1761,6 +1795,7 @@ pub fn parse_css(input: &str, order: &mut usize, media: &MediaContext, origin: u
                     order: *order,
                     origin,
                     pseudo,
+                    nth_matches: nth_cache_for(text),
                 });
                 *order += 1;
             }
@@ -2107,7 +2142,7 @@ fn collect_matching_declarations(
         .filter(|rule| {
             rule.selectors
                 .iter()
-                .any(|selector| selector.matches(element))
+                .any(|selector| selector_matches(rule, selector, element))
         })
     {
         for declaration in &rule.declarations {

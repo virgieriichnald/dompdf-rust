@@ -82,6 +82,27 @@ pub enum ListStylePosition {
     Inside,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TableLayout {
+    #[default]
+    Auto,
+    Fixed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptionSide {
+    #[default]
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EmptyCells {
+    #[default]
+    Show,
+    Hide,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ListStyle {
     #[default]
@@ -175,6 +196,16 @@ pub struct BorderSpec {
     pub right: bool,
     pub bottom: bool,
     pub left: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BoxShadow {
+    pub color: [f32; 3],
+    pub alpha: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub blur: f32,
+    pub spread: f32,
 }
 
 impl Default for BorderSpec {
@@ -314,7 +345,7 @@ impl PageRules {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Length {
     pub value: f32,
     pub unit: Unit,
@@ -390,12 +421,25 @@ pub struct Style {
     pub background_position_x_is_length: bool,
     pub background_position_y_is_length: bool,
     pub border: Option<BorderSpec>,
+    pub box_shadow: Vec<BoxShadow>,
+    pub text_shadow: Vec<BoxShadow>,
     pub outline: Option<OutlineSpec>,
     pub opacity: f32,
     pub border_radius: [f32; 4],
     pub border_collapse: BorderCollapse,
     pub border_spacing: f32,
+    pub table_layout: TableLayout,
+    pub caption_side: CaptionSide,
+    pub empty_cells: EmptyCells,
     pub vertical_align: VerticalAlign,
+    /// Baseline shift in points (positive raises the text), resolved from `vertical_align`.
+    pub baseline_shift: f32,
+    pub visibility_hidden: bool,
+    pub overflow_hidden: bool,
+    pub transform: Vec<TransformOp>,
+    pub transform_origin: [Length; 2],
+    pub small_caps: bool,
+    pub rtl: bool,
     pub text_align: TextAlign,
     pub display: Display,
     pub px_scale: f32,
@@ -404,6 +448,8 @@ pub struct Style {
     pub list_style: ListStyle,
     pub list_style_position: ListStylePosition,
     pub list_style_image: Option<String>,
+    pub quotes: Vec<(String, String)>,
+    pub quote_depth: usize,
     pub text_indent: Length,
     pub letter_spacing: Length,
     pub word_spacing: Length,
@@ -472,12 +518,33 @@ impl Default for Style {
             background_position_x_is_length: false,
             background_position_y_is_length: false,
             border: None,
+            box_shadow: Vec::new(),
+            text_shadow: Vec::new(),
             outline: None,
             opacity: 1.0,
             border_radius: [0.0; 4],
             border_collapse: BorderCollapse::Separate,
             border_spacing: 0.0,
+            table_layout: TableLayout::Auto,
+            caption_side: CaptionSide::Top,
+            empty_cells: EmptyCells::Show,
             vertical_align: VerticalAlign::Baseline,
+            baseline_shift: 0.0,
+            visibility_hidden: false,
+            overflow_hidden: false,
+            transform: Vec::new(),
+            transform_origin: [
+                Length {
+                    value: 50.0,
+                    unit: Unit::Percent,
+                },
+                Length {
+                    value: 50.0,
+                    unit: Unit::Percent,
+                },
+            ],
+            small_caps: false,
+            rtl: false,
             text_align: TextAlign::Left,
             display: Display::Inline,
             px_scale: px_scale(DEFAULT_DPI),
@@ -486,6 +553,11 @@ impl Default for Style {
             list_style: ListStyle::Disc,
             list_style_position: ListStylePosition::Outside,
             list_style_image: None,
+            quotes: vec![
+                ("“".to_string(), "”".to_string()),
+                ("‘".to_string(), "’".to_string()),
+            ],
+            quote_depth: 0,
             text_indent: Length::default(),
             letter_spacing: Length::default(),
             word_spacing: Length::default(),
@@ -534,6 +606,14 @@ impl Style {
             list_style: parent.list_style.clone(),
             list_style_position: parent.list_style_position,
             list_style_image: parent.list_style_image.clone(),
+            quotes: parent.quotes.clone(),
+            quote_depth: parent.quote_depth,
+            text_shadow: parent.text_shadow.clone(),
+            visibility_hidden: parent.visibility_hidden,
+            small_caps: parent.small_caps,
+            rtl: parent.rtl,
+            caption_side: parent.caption_side,
+            empty_cells: parent.empty_cells,
             text_indent: parent.text_indent,
             letter_spacing: parent.letter_spacing,
             word_spacing: parent.word_spacing,
@@ -744,12 +824,31 @@ pub enum BorderCollapse {
     Collapse,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VerticalAlign {
     Baseline,
     Top,
     Middle,
     Bottom,
+    Sub,
+    Super,
+    TextTop,
+    TextBottom,
+    /// Raise (positive) or lower (negative) the baseline by a length or percentage.
+    Shift(Length),
+}
+
+/// One function of the CSS `transform` property. Lengths are resolved against
+/// the box size at layout time, so percentages stay symbolic here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TransformOp {
+    Matrix([f32; 6]),
+    Translate(Length, Length),
+    Scale(f32, f32),
+    /// Angle in radians, positive is clockwise on screen.
+    Rotate(f32),
+    /// Angles in radians.
+    Skew(f32, f32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1309,6 +1408,7 @@ fn split_css_tokens(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut quote = None;
+    let mut depth = 0usize;
 
     for ch in input.chars() {
         if let Some(marker) = quote {
@@ -1323,7 +1423,15 @@ fn split_css_tokens(input: &str) -> Vec<String> {
                 current.push(ch);
                 quote = Some(ch);
             }
-            ch if ch.is_whitespace() => {
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ch if ch.is_whitespace() && depth == 0 => {
                 if !current.is_empty() {
                     tokens.push(current.trim_matches(['"', '\'']).to_string());
                     current.clear();
@@ -1338,17 +1446,92 @@ fn split_css_tokens(input: &str) -> Vec<String> {
     tokens
 }
 
+fn split_comma_list(input: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut depth = 0usize;
+
+    for ch in input.chars() {
+        if let Some(marker) = quote {
+            current.push(ch);
+            if ch == marker {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                current.push(ch);
+                quote = Some(ch);
+            }
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                if !current.trim().is_empty() {
+                    parts.push(current.trim().to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.trim().is_empty() {
+        parts.push(current.trim().to_string());
+    }
+    parts
+}
+
+fn parse_box_shadow(
+    value: &str,
+    color: [f32; 3],
+    font_size: f32,
+    containing_width: f32,
+    scale: f32,
+) -> Vec<BoxShadow> {
+    split_comma_list(value)
+        .into_iter()
+        .filter_map(|part| {
+            let mut lengths = Vec::new();
+            let mut shadow_color = color;
+            let mut alpha = 1.0;
+            for token in split_css_tokens(&part) {
+                if token.eq_ignore_ascii_case("inset") {
+                    continue;
+                }
+                if let Some(length) = parse_length(&token) {
+                    lengths.push(length.resolve_with_size(font_size, containing_width, scale));
+                } else if let Some(parsed) = parse_color(&token) {
+                    shadow_color = parsed;
+                    if let Some(parsed_alpha) = parse_color_alpha(&token) {
+                        alpha = parsed_alpha;
+                    }
+                }
+            }
+            if lengths.len() < 2 {
+                return None;
+            }
+            Some(BoxShadow {
+                color: shadow_color,
+                alpha,
+                offset_x: lengths[0],
+                offset_y: lengths[1],
+                blur: lengths.get(2).copied().unwrap_or(0.0).max(0.0),
+                spread: lengths.get(3).copied().unwrap_or(0.0),
+            })
+        })
+        .collect()
+}
+
 fn clean_family(value: &str) -> Option<String> {
     let first = value.split(',').next()?.trim();
-    let unquoted = first
-        .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-        .or_else(|| {
-            first
-                .strip_prefix('\'')
-                .and_then(|value| value.strip_suffix('\''))
-        })
-        .unwrap_or(first);
+    let unquoted = first.trim_matches(['"', '\'']);
 
     if unquoted.is_empty() {
         None
@@ -1709,6 +1892,7 @@ pub fn style_for(element: &ElementRef, parent: &Style, rules: &[Rule]) -> Style 
     }
 
     apply_cascaded(&mut style, parent, declarations);
+    resolve_baseline_shift(&mut style, parent.font_size);
     style
 }
 
@@ -1721,6 +1905,7 @@ pub fn pseudo_style_for(
     let mut style = Style::inherited(parent);
     let declarations = collect_matching_declarations(element, rules, pseudo);
     apply_cascaded(&mut style, parent, declarations);
+    resolve_baseline_shift(&mut style, parent.font_size);
     style
 }
 
@@ -1825,6 +2010,17 @@ fn resolve_value(
     output
 }
 
+/// Gives a bare number from an HTML size attribute the `px` unit. Other values,
+/// such as `50%` or `2em`, are returned unchanged.
+fn html_pixel_value(value: &str) -> String {
+    let trimmed = value.trim();
+    if !trimmed.is_empty() && trimmed.chars().all(|ch| ch.is_ascii_digit() || ch == '.') {
+        format!("{trimmed}px")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn find_matching_paren(input: &str) -> Option<usize> {
     let mut depth = 0usize;
     for (index, ch) in input.char_indices() {
@@ -1890,7 +2086,9 @@ fn presentational_declarations(element: &ElementRef) -> Vec<Declaration> {
         ("vspace", "margin-top"),
     ] {
         if let Some(value) = element.attr(attribute) {
-            push_declaration(&mut declarations, property, value);
+            // HTML sizes given as bare numbers are pixels, not points.
+            let value = html_pixel_value(value);
+            push_declaration(&mut declarations, property, value.clone());
             if attribute == "hspace" {
                 push_declaration(&mut declarations, "margin-right", value);
             } else if attribute == "vspace" {
@@ -1928,6 +2126,60 @@ fn push_declaration(declarations: &mut Vec<Declaration>, property: &str, value: 
         value: value.into(),
         important: false,
     });
+}
+
+fn apply_font_shorthand(style: &mut Style, value: &str, parent_size: f32) -> Option<String> {
+    let tokens = split_css_tokens(value);
+    let mut bold = false;
+    let mut italic = false;
+    let mut family_start = tokens.len();
+    let mut line_height = "normal".to_string();
+
+    for (index, token) in tokens.iter().enumerate() {
+        let lower = token.to_ascii_lowercase();
+        if matches!(lower.as_str(), "italic" | "oblique") {
+            italic = true;
+            family_start = index + 1;
+            continue;
+        }
+        if matches!(lower.as_str(), "normal" | "lighter") {
+            family_start = index + 1;
+            continue;
+        }
+        if lower == "bold"
+            || lower == "bolder"
+            || lower.parse::<u32>().is_ok_and(|weight| weight >= 600)
+        {
+            bold = true;
+            family_start = index + 1;
+            continue;
+        }
+        if lower == "small-caps" || lower.starts_with("font-stretch") {
+            style.small_caps = lower == "small-caps";
+            family_start = index + 1;
+            continue;
+        }
+
+        let (size, explicit_line_height) = token
+            .split_once('/')
+            .map(|(size, line_height)| (size, Some(line_height)))
+            .unwrap_or((token.as_str(), None));
+        if parse_font_size(size, parent_size, style.px_scale).is_some() {
+            style.font_size = parse_font_size(size, parent_size, style.px_scale)?;
+            line_height = explicit_line_height
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "normal".to_string());
+            family_start = index + 1;
+            break;
+        }
+    }
+
+    let family = tokens.get(family_start..)?.join(" ");
+    style.font_family = clean_family(&family)?;
+    style.bold = bold;
+    style.italic = italic;
+    Some(line_height)
 }
 
 fn html_font_size(value: &str) -> Option<&'static str> {
@@ -2027,6 +2279,11 @@ fn apply_style_declarations(
                 if let Some(color) = parse_color(value) {
                     style.color = color;
                     style.color_alpha = parse_color_alpha(value).unwrap_or(1.0);
+                }
+            }
+            "font" => {
+                if let Some(height) = apply_font_shorthand(style, value, parent_size) {
+                    line_height_value = Some(height);
                 }
             }
             "font-size" => {
@@ -2183,6 +2440,21 @@ fn apply_style_declarations(
                 style.offset_bottom =
                     parse_length_resolved(value, parent_size, containing_width, style.px_scale);
             }
+            "quotes" => {
+                if value.trim().eq_ignore_ascii_case("none") {
+                    style.quotes = Vec::new();
+                } else {
+                    let tokens = split_css_tokens(value);
+                    let quotes = tokens
+                        .chunks(2)
+                        .filter(|pair| pair.len() == 2)
+                        .map(|pair| (pair[0].clone(), pair[1].clone()))
+                        .collect::<Vec<_>>();
+                    if !quotes.is_empty() {
+                        style.quotes = quotes;
+                    }
+                }
+            }
             "content" => {
                 if value.trim().eq_ignore_ascii_case("none")
                     || value.trim().eq_ignore_ascii_case("normal")
@@ -2305,13 +2577,55 @@ fn apply_style_declarations(
                     style.border_spacing = length.resolve_with(style.font_size, style.px_scale);
                 }
             }
-            "vertical-align" => {
-                style.vertical_align = match value.trim().to_ascii_lowercase().as_str() {
-                    "top" => VerticalAlign::Top,
-                    "middle" => VerticalAlign::Middle,
-                    "bottom" => VerticalAlign::Bottom,
-                    _ => VerticalAlign::Baseline,
+            "table-layout" => {
+                style.table_layout = if value.trim().eq_ignore_ascii_case("fixed") {
+                    TableLayout::Fixed
+                } else {
+                    TableLayout::Auto
                 };
+            }
+            "caption-side" => {
+                style.caption_side = if value.trim().eq_ignore_ascii_case("bottom") {
+                    CaptionSide::Bottom
+                } else {
+                    CaptionSide::Top
+                };
+            }
+            "empty-cells" => {
+                style.empty_cells = if value.trim().eq_ignore_ascii_case("hide") {
+                    EmptyCells::Hide
+                } else {
+                    EmptyCells::Show
+                };
+            }
+            "vertical-align" => {
+                style.vertical_align =
+                    parse_vertical_align(value).unwrap_or(VerticalAlign::Baseline);
+            }
+            "visibility" => match value.trim().to_ascii_lowercase().as_str() {
+                "hidden" | "collapse" => style.visibility_hidden = true,
+                "visible" => style.visibility_hidden = false,
+                _ => {}
+            },
+            "overflow" => {
+                let lower = value.trim().to_ascii_lowercase();
+                style.overflow_hidden = matches!(lower.as_str(), "hidden" | "clip");
+            }
+            "transform" => {
+                if let Some(ops) = parse_transform(value) {
+                    style.transform = ops;
+                }
+            }
+            "transform-origin" => {
+                if let Some(origin) = parse_transform_origin(value) {
+                    style.transform_origin = origin;
+                }
+            }
+            "direction" => {
+                style.rtl = value.trim().eq_ignore_ascii_case("rtl");
+            }
+            "font-variant" => {
+                style.small_caps = value.trim().eq_ignore_ascii_case("small-caps");
             }
             "background" => {
                 if parse_color(value).is_none() {
@@ -2484,6 +2798,30 @@ fn apply_style_declarations(
                         });
                     }
                 }
+            }
+            "box-shadow" => {
+                style.box_shadow = parse_box_shadow(
+                    value,
+                    style.color,
+                    style.font_size,
+                    containing_width,
+                    style.px_scale,
+                );
+            }
+            "text-shadow" => {
+                style.text_shadow = parse_box_shadow(
+                    value,
+                    style.color,
+                    style.font_size,
+                    containing_width,
+                    style.px_scale,
+                )
+                .into_iter()
+                .map(|shadow| BoxShadow {
+                    spread: 0.0,
+                    ..shadow
+                })
+                .collect();
             }
             "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
                 let sides = match property {
@@ -2796,6 +3134,173 @@ fn style_for_tag(tag: &str, parent: &Style) -> Style {
     }
 
     style
+}
+
+/// Converts `vertical-align` into a baseline shift in points. The ratios follow
+/// the usual font-metric approximations (subscript ~0.2em down, superscript
+/// ~0.33em up) since the fonts' own OS/2 offsets are not consulted here.
+fn resolve_baseline_shift(style: &mut Style, parent_size: f32) {
+    style.baseline_shift = match style.vertical_align {
+        VerticalAlign::Sub => -0.2 * parent_size,
+        VerticalAlign::Super => 0.33 * parent_size,
+        VerticalAlign::TextTop => 0.8 * (parent_size - style.font_size),
+        VerticalAlign::TextBottom => -0.2 * (parent_size - style.font_size),
+        VerticalAlign::Shift(length) => length.resolve_with_size(
+            style.font_size,
+            style.font_size * style.line_height,
+            style.px_scale,
+        ),
+        _ => 0.0,
+    };
+}
+
+fn parse_vertical_align(value: &str) -> Option<VerticalAlign> {
+    let lower = value.trim().to_ascii_lowercase();
+    Some(match lower.as_str() {
+        "baseline" => VerticalAlign::Baseline,
+        "top" => VerticalAlign::Top,
+        "middle" => VerticalAlign::Middle,
+        "bottom" => VerticalAlign::Bottom,
+        "sub" => VerticalAlign::Sub,
+        "super" => VerticalAlign::Super,
+        "text-top" => VerticalAlign::TextTop,
+        "text-bottom" => VerticalAlign::TextBottom,
+        _ => VerticalAlign::Shift(parse_length(&lower)?),
+    })
+}
+
+fn parse_angle(input: &str) -> Option<f32> {
+    let text = input.trim().to_ascii_lowercase();
+    let (number, factor) = if let Some(value) = text.strip_suffix("deg") {
+        (value, std::f32::consts::PI / 180.0)
+    } else if let Some(value) = text.strip_suffix("grad") {
+        (value, std::f32::consts::PI / 200.0)
+    } else if let Some(value) = text.strip_suffix("turn") {
+        (value, std::f32::consts::TAU)
+    } else if let Some(value) = text.strip_suffix("rad") {
+        (value, 1.0)
+    } else {
+        // Unitless angles are not valid CSS except zero; treat them as degrees.
+        (text.as_str(), std::f32::consts::PI / 180.0)
+    };
+    number.trim().parse::<f32>().ok().map(|value| value * factor)
+}
+
+fn parse_transform_function(name: &str, args: &[&str]) -> Option<TransformOp> {
+    let number = |index: usize| args.get(index)?.parse::<f32>().ok();
+    let zero = Length {
+        value: 0.0,
+        unit: Unit::Pt,
+    };
+    match name {
+        "matrix" if args.len() == 6 => {
+            let mut matrix = [0.0; 6];
+            for (index, slot) in matrix.iter_mut().enumerate() {
+                *slot = number(index)?;
+            }
+            Some(TransformOp::Matrix(matrix))
+        }
+        "translate" => {
+            let x = parse_length(args.first()?)?;
+            let y = match args.get(1) {
+                Some(value) => parse_length(value)?,
+                None => zero,
+            };
+            Some(TransformOp::Translate(x, y))
+        }
+        "translatex" => Some(TransformOp::Translate(
+            parse_length(args.first()?)?,
+            zero,
+        )),
+        "translatey" => Some(TransformOp::Translate(
+            zero,
+            parse_length(args.first()?)?,
+        )),
+        "scale" => {
+            let x = number(0)?;
+            let y = if args.len() > 1 { number(1)? } else { x };
+            Some(TransformOp::Scale(x, y))
+        }
+        "scalex" => Some(TransformOp::Scale(number(0)?, 1.0)),
+        "scaley" => Some(TransformOp::Scale(1.0, number(0)?)),
+        "rotate" => Some(TransformOp::Rotate(parse_angle(args.first()?)?)),
+        "skew" => {
+            let x = parse_angle(args.first()?)?;
+            let y = match args.get(1) {
+                Some(value) => parse_angle(value)?,
+                None => 0.0,
+            };
+            Some(TransformOp::Skew(x, y))
+        }
+        "skewx" => Some(TransformOp::Skew(parse_angle(args.first()?)?, 0.0)),
+        "skewy" => Some(TransformOp::Skew(0.0, parse_angle(args.first()?)?)),
+        _ => None,
+    }
+}
+
+/// Parses a `transform` value such as `rotate(45deg) translate(10px, 0)`.
+/// Returns `None` when the value is not a valid transform list.
+fn parse_transform(input: &str) -> Option<Vec<TransformOp>> {
+    let mut rest = input.trim();
+    if rest.eq_ignore_ascii_case("none") {
+        return Some(Vec::new());
+    }
+    let mut ops = Vec::new();
+    while !rest.is_empty() {
+        let open = rest.find('(')?;
+        let close = rest[open..].find(')')? + open;
+        let name = rest[..open].trim().to_ascii_lowercase();
+        let args = rest[open + 1..close]
+            .split(',')
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        ops.push(parse_transform_function(&name, &args)?);
+        rest = rest[close + 1..].trim_start();
+    }
+    Some(ops)
+}
+
+fn origin_component(token: &str, vertical: bool) -> Option<Length> {
+    let percent = |value: f32| Length {
+        value,
+        unit: Unit::Percent,
+    };
+    Some(match token {
+        "left" if !vertical => percent(0.0),
+        "right" if !vertical => percent(100.0),
+        "top" if vertical => percent(0.0),
+        "bottom" if vertical => percent(100.0),
+        "center" => percent(50.0),
+        _ => parse_length(token)?,
+    })
+}
+
+/// Parses `transform-origin`, returning the x and y components.
+fn parse_transform_origin(input: &str) -> Option<[Length; 2]> {
+    let lower = input.trim().to_ascii_lowercase();
+    let tokens = lower.split_whitespace().collect::<Vec<_>>();
+    let (first, second) = match tokens.as_slice() {
+        [single] => {
+            if matches!(*single, "top" | "bottom") {
+                ("center", *single)
+            } else {
+                (*single, "center")
+            }
+        }
+        [a, b] => {
+            // `top left` is valid CSS too: put the vertical keyword second.
+            if matches!(*a, "top" | "bottom") || matches!(*b, "left" | "right") {
+                (*b, *a)
+            } else {
+                (*a, *b)
+            }
+        }
+        _ => return None,
+    };
+    Some([
+        origin_component(first, false)?,
+        origin_component(second, true)?,
+    ])
 }
 
 pub fn parse_length(input: &str) -> Option<Length> {

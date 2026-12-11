@@ -15,8 +15,8 @@ use crate::css::{
     BackgroundAttachment, BackgroundBox, BackgroundRepeat, BackgroundSize, BorderStyle, TextAlign,
 };
 use crate::layout::{
-    Document, FontId, FontKind, FormControl, InlineItem, Line, Page, StructureRole,
-    load_pdf_a_font, measure,
+    Document, Effect, FontId, FontKind, FormControl, InlineItem, Line, Page, PageGeometry,
+    StructureRole, VectorImage, VectorSegment, load_pdf_a_font, measure,
 };
 
 #[derive(Clone, Copy)]
@@ -524,7 +524,7 @@ pub fn write_pdf(document: &Document) -> Vec<u8> {
             let bold = index == 1 || index == 3;
             let italic = index >= 2;
             if let Some(font) = load_pdf_a_font(bold, italic) {
-                write_embedded_font(&mut pdf, &font, refs, &used_chars);
+                write_embedded_font(&mut pdf, &font, refs, &used_chars, document.font_subsetting);
             }
         }
     } else {
@@ -583,7 +583,7 @@ pub fn write_pdf(document: &Document) -> Vec<u8> {
     }
 
     for (font, refs) in document.fonts.iter().zip(font_refs.iter()) {
-        write_embedded_font(&mut pdf, font, refs, &used_chars);
+        write_embedded_font(&mut pdf, font, refs, &used_chars, document.font_subsetting);
     }
 
     for (page_index, page) in document.pages.iter().enumerate() {
@@ -735,6 +735,7 @@ fn write_embedded_font(
     font: &crate::layout::EmbeddedFont,
     refs: &FontRefs,
     used_chars: &HashSet<char>,
+    subset: bool,
 ) {
     let info = SystemInfo {
         registry: Str(b"Adobe"),
@@ -742,13 +743,25 @@ fn write_embedded_font(
         supplement: 0,
     };
 
+    // Subsetting keeps glyph IDs, so the Identity CID mapping still applies.
+    // CFF fonts are embedded whole.
+    let data = if subset && !font.is_cff {
+        let wanted: HashSet<u16> = used_chars
+            .iter()
+            .filter_map(|ch| font.glyphs.get(ch).copied())
+            .collect();
+        crate::layout::subset_truetype(&font.data, &wanted).unwrap_or_else(|| font.data.clone())
+    } else {
+        font.data.clone()
+    };
+
     if font.is_cff {
-        pdf.stream(refs.file, font.data.as_slice())
+        pdf.stream(refs.file, data.as_slice())
             .pair(Name(b"Subtype"), Name(b"CIDFontType0C"))
             .finish();
     } else {
-        pdf.stream(refs.file, font.data.as_slice())
-            .pair(Name(b"Length1"), font.data.len() as i32)
+        pdf.stream(refs.file, data.as_slice())
+            .pair(Name(b"Length1"), data.len() as i32)
             .finish();
     }
 
@@ -1195,9 +1208,34 @@ fn collect_opacities(document: &Document) -> Vec<f32> {
             if let Some(border) = line.border {
                 push(border.alpha);
             }
+            for shadow in &line.box_shadow {
+                push(shadow.alpha);
+            }
             for item in &line.items {
-                if let InlineItem::Text(run) = item {
-                    push(run.alpha);
+                match item {
+                    InlineItem::Text(run) => {
+                        push(run.alpha);
+                        for shadow in &run.text_shadow {
+                            push(shadow.alpha);
+                        }
+                    }
+                    InlineItem::Image(image) => {
+                        if let Some(vector) = document
+                            .images
+                            .get(image.image)
+                            .and_then(|asset| asset.vector.as_ref())
+                        {
+                            for path in &vector.paths {
+                                if let Some(fill) = path.fill {
+                                    push(fill.alpha);
+                                }
+                                if let Some((stroke, _)) = path.stroke {
+                                    push(stroke.alpha);
+                                }
+                            }
+                        }
+                    }
+                    InlineItem::Form(_) => {}
                 }
             }
         }
@@ -1387,6 +1425,145 @@ fn rounded_rect_path(
         .close_path();
 }
 
+/// Horizontal position where a line's items start, honoring `text-align` within
+/// the owning block's content box.
+fn line_start_x(line: &Line, geometry: &PageGeometry) -> f32 {
+    let left = geometry.margin_left + line.left + line.text_inset;
+    let page_width = geometry.width - geometry.margin_left - geometry.margin_right;
+    let available = line.align_width.unwrap_or(page_width);
+    match line.align {
+        TextAlign::Left | TextAlign::Justify => left,
+        TextAlign::Center => left + (available - line.width) / 2.0,
+        TextAlign::Right => left + available - line.width,
+    }
+}
+
+/// Draws an SVG as vector paths inside the box at `(x, y)` with the given size.
+/// `state_for` maps an alpha to its ExtGState index, as collected for the page.
+fn draw_vector_image(
+    content: &mut Content,
+    image: &VectorImage,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    state_for: &dyn Fn(f32) -> Option<usize>,
+) {
+    // Paths are in CSS pixels with y down. The matrix maps them into the box
+    // and flips the y axis for PDF.
+    let scale_x = width / image.width.max(f32::EPSILON);
+    let scale_y = height / image.height.max(f32::EPSILON);
+    content
+        .save_state()
+        .transform([scale_x, 0.0, 0.0, -scale_y, x, y + height]);
+
+    for path in &image.paths {
+        let alpha = path
+            .fill
+            .map(|fill| fill.alpha)
+            .or_else(|| path.stroke.map(|(stroke, _)| stroke.alpha))
+            .unwrap_or(1.0);
+        let state = state_for(alpha);
+        if let Some(state) = state {
+            let name = format!("GS{}", state + 1);
+            content.save_state().op("gs").operand(Name(name.as_bytes()));
+        }
+
+        for segment in &path.segments {
+            match *segment {
+                VectorSegment::Move([px, py]) => {
+                    content.move_to(px, py);
+                }
+                VectorSegment::Line([px, py]) => {
+                    content.line_to(px, py);
+                }
+                VectorSegment::Cubic([ax, ay], [bx, by], [cx, cy]) => {
+                    content.cubic_to(ax, ay, bx, by, cx, cy);
+                }
+                VectorSegment::Close => {
+                    content.close_path();
+                }
+            }
+        }
+
+        match (path.fill, path.stroke) {
+            (Some(fill), Some((stroke, line_width))) => {
+                let [fr, fg, fb] = fill.color;
+                let [sr, sg, sb] = stroke.color;
+                content
+                    .set_fill_rgb(fr, fg, fb)
+                    .set_stroke_rgb(sr, sg, sb)
+                    .set_line_width(line_width);
+                if path.even_odd {
+                    content.fill_even_odd_and_stroke();
+                } else {
+                    content.fill_nonzero_and_stroke();
+                }
+            }
+            (Some(fill), None) => {
+                let [r, g, b] = fill.color;
+                content.set_fill_rgb(r, g, b);
+                if path.even_odd {
+                    content.fill_even_odd();
+                } else {
+                    content.fill_nonzero();
+                }
+            }
+            (None, Some((stroke, line_width))) => {
+                let [r, g, b] = stroke.color;
+                content
+                    .set_stroke_rgb(r, g, b)
+                    .set_line_width(line_width)
+                    .stroke();
+            }
+            (None, None) => {
+                content.end_path();
+            }
+        }
+
+        if state.is_some() {
+            content.restore_state();
+        }
+    }
+    content.restore_state();
+}
+
+/// Emits the line's transform and clip effects into the current graphics state.
+/// The caller wraps this in `q` and `Q`. Effects are in CSS layout space (y down,
+/// relative to the margins) and are converted to PDF space here.
+fn apply_line_effects(content: &mut Content, line: &Line, geometry: &PageGeometry) {
+    let origin_x = geometry.margin_left;
+    let origin_y = geometry.height - geometry.margin_top;
+    for effect in &line.effects {
+        match *effect {
+            Effect::Transform { origin, matrix } => {
+                let [a, b, c, d, e, f] = matrix;
+                // A vertical flip conjugates the CSS matrix into PDF space.
+                let (b, c, f) = (-b, -c, -f);
+                let ox = origin_x + origin[0];
+                let oy = origin_y - origin[1];
+                // Keep the origin fixed: translate, apply, translate back.
+                let e = e + ox - (a * ox + c * oy);
+                let f = f + oy - (b * ox + d * oy);
+                content.transform([a, b, c, d, e, f]);
+            }
+            Effect::Clip {
+                left,
+                top,
+                width,
+                height,
+            } => {
+                let x = origin_x + left;
+                let y = origin_y - top - height;
+                content
+                    .rect(x, y, width, height)
+                    .clip_nonzero()
+                    .end_path();
+            }
+        }
+    }
+}
+
 fn build_content(
     page: &Page,
     document: &Document,
@@ -1453,14 +1630,13 @@ fn build_content(
             let name = format!("GS{}", state + 1);
             content.op("gs").operand(Name(name.as_bytes()));
         }
+        let has_effects = !line.effects.is_empty();
+        if has_effects {
+            content.save_state();
+            apply_line_effects(&mut content, line, &page.geometry);
+        }
 
-        let x = match line.align {
-            TextAlign::Left | TextAlign::Justify => margin_left,
-            TextAlign::Center => {
-                margin_left + (width - margin_left - margin_right - line.width) / 2.0
-            }
-            TextAlign::Right => width - margin_right - line.width,
-        } + line.left;
+        let x = line_start_x(line, &page.geometry);
         let line_y = height - margin_top - line.top - line.height;
         let line_width = line.background_width.unwrap_or(line.width);
         let border_left = margin_left + line.left;
@@ -1491,7 +1667,39 @@ fn build_content(
                 )
             };
 
+        for shadow in line.box_shadow.iter().filter(|_| line.visible) {
+            let expand = shadow.spread + shadow.blur * 0.5;
+            let shadow_left = border_left + shadow.offset_x - expand;
+            let shadow_bottom = line_y - shadow.offset_y - expand;
+            let shadow_width = line_width + expand * 2.0;
+            let shadow_height = line.height + expand * 2.0;
+            if shadow_width <= 0.0 || shadow_height <= 0.0 {
+                continue;
+            }
+            let shadow_state = state_for(shadow.alpha);
+            if let Some(state) = shadow_state {
+                content.save_state();
+                let name = format!("GS{}", state + 1);
+                content.op("gs").operand(Name(name.as_bytes()));
+            }
+            content.set_fill_rgb(shadow.color[0], shadow.color[1], shadow.color[2]);
+            let radius = line.border_radius;
+            rounded_rect_path(
+                &mut content,
+                shadow_left,
+                shadow_bottom,
+                shadow_width,
+                shadow_height,
+                radius,
+            );
+            content.fill_nonzero();
+            if shadow_state.is_some() {
+                content.restore_state();
+            }
+        }
+
         if let Some(index) = line.background_image
+            && line.visible
             && let Some(asset) = document.images.get(index)
         {
             let natural_width = asset.width as f32 * document.px_scale;
@@ -1604,7 +1812,7 @@ fn build_content(
             }
         }
 
-        if let Some(color) = line.background {
+        if let Some(color) = line.background.filter(|_| line.visible) {
             let background_alpha = state_for(line.background_alpha);
             if let Some(state) = background_alpha {
                 content.save_state();
@@ -1626,7 +1834,7 @@ fn build_content(
             }
         }
 
-        if let Some(border) = line.border {
+        if let Some(border) = line.border.filter(|_| line.visible) {
             let color = border.color;
             let width = border.width;
             let border_alpha = state_for(border.alpha);
@@ -1707,7 +1915,7 @@ fn build_content(
             }
         }
 
-        if let Some(outline) = line.outline {
+        if let Some(outline) = line.outline.filter(|_| line.visible) {
             let outline_width = outline.width;
             let outline_alpha = state_for(outline.alpha);
             if let Some(state) = outline_alpha {
@@ -1783,7 +1991,9 @@ fn build_content(
             if gaps == 0 {
                 0.0
             } else {
-                let available = width - margin_left - margin_right - line.left;
+                let available = line
+                    .align_width
+                    .unwrap_or(width - margin_left - margin_right - line.left);
                 (available - line.width) / gaps as f32
             }
         } else {
@@ -1799,10 +2009,6 @@ fn build_content(
                         FontId::Embedded(index) => to_cids(&run.text, &document.fonts[index]),
                     };
 
-                    if bytes.is_empty() {
-                        continue;
-                    }
-
                     let spacing = run.spacing
                         + if run.text == " " {
                             extra_per_space
@@ -1815,6 +2021,45 @@ fn build_content(
                         } else {
                             0.0
                         };
+
+                    // Hidden text keeps its space so the layout does not move.
+                    if !run.visible {
+                        cursor += width;
+                        continue;
+                    }
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    // `vertical-align` moves the glyphs but not the line box.
+                    let baseline = baseline + run.rise;
+                    for shadow in &run.text_shadow {
+                        let shadow_state = state_for(shadow.alpha);
+                        if let Some(state) = shadow_state {
+                            content.save_state();
+                            let state_name = format!("GS{}", state + 1);
+                            content.op("gs").operand(Name(state_name.as_bytes()));
+                        }
+                        content
+                            .begin_text()
+                            .set_char_spacing(spacing)
+                            .set_text_matrix([
+                                1.0,
+                                0.0,
+                                0.0,
+                                1.0,
+                                cursor + shadow.offset_x,
+                                baseline - shadow.offset_y,
+                            ])
+                            .set_font(Name(name.as_slice()), run.size)
+                            .set_fill_rgb(shadow.color[0], shadow.color[1], shadow.color[2])
+                            .show(Str(bytes.as_slice()))
+                            .set_char_spacing(0.0)
+                            .end_text();
+                        if shadow_state.is_some() {
+                            content.restore_state();
+                        }
+                    }
+
                     let run_alpha = state_for(run.alpha);
                     if let Some(state) = run_alpha {
                         content.save_state();
@@ -1857,15 +2102,36 @@ fn build_content(
                     cursor += width;
                 }
                 InlineItem::Image(image) => {
+                    if !image.visible {
+                        cursor += image.width;
+                        continue;
+                    }
                     let top = line.top + (line.height - image.height) / 2.0;
                     let y = height - margin_top - top - image.height;
                     let name = format!("Im{}", image.image + 1);
 
-                    content
-                        .save_state()
-                        .transform([image.width, 0.0, 0.0, image.height, cursor, y])
-                        .x_object(Name(name.as_bytes()))
-                        .restore_state();
+                    match document
+                        .images
+                        .get(image.image)
+                        .and_then(|asset| asset.vector.as_ref())
+                    {
+                        Some(vector) => draw_vector_image(
+                            &mut content,
+                            vector,
+                            cursor,
+                            y,
+                            image.width,
+                            image.height,
+                            &state_for,
+                        ),
+                        None => {
+                            content
+                                .save_state()
+                                .transform([image.width, 0.0, 0.0, image.height, cursor, y])
+                                .x_object(Name(name.as_bytes()))
+                                .restore_state();
+                        }
+                    }
 
                     cursor += image.width;
                 }
@@ -1873,6 +2139,18 @@ fn build_content(
             }
         }
 
+        if document.debug_layout {
+            content
+                .save_state()
+                .set_stroke_rgb(1.0, 0.0, 0.0)
+                .set_line_width(0.3)
+                .rect(border_left, line_y, line_width, line.height)
+                .stroke()
+                .restore_state();
+        }
+        if has_effects {
+            content.restore_state();
+        }
         if alpha_state.is_some() {
             content.restore_state();
         }
@@ -1883,9 +2161,16 @@ fn build_content(
 
     content.begin_marked_content(Name(b"Artifact"));
     for line in &page.lines {
-        let mut cursor = margin_left + line.left;
+        let mut cursor = line_start_x(line, &page.geometry);
+        let has_effects = !line.effects.is_empty();
+        if has_effects {
+            content.save_state();
+            apply_line_effects(&mut content, line, &page.geometry);
+        }
         for item in &line.items {
-            if let InlineItem::Form(form) = item {
+            if let InlineItem::Form(form) = item
+                && form.visible
+            {
                 let top = line.top + (line.height - form.height) / 2.0;
                 let y = height - margin_top - top - form.height;
                 let text = form.control.display_text();
@@ -1908,6 +2193,9 @@ fn build_content(
                 content.restore_state();
             }
             cursor += inline_width(item);
+        }
+        if has_effects {
+            content.restore_state();
         }
     }
     content.end_marked_content();

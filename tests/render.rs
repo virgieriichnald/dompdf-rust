@@ -584,8 +584,10 @@ fn embeds_inline_svg() {
     );
     let raw = String::from_utf8_lossy(&pdf);
 
+    // Inline SVG is drawn as vector paths, not as the raster image XObject.
     assert!(raw.contains("/Subtype /Image"));
-    assert!(raw.contains("Im1 Do"));
+    assert!(!raw.contains("Im1 Do"));
+    assert!(raw.contains("\nf\n"));
 }
 
 #[test]
@@ -682,8 +684,19 @@ fn rejects_images_over_byte_limit() {
         &Options::default().image_byte_limit(png.len()),
     );
 
-    assert!(!String::from_utf8_lossy(&rejected).contains("/Subtype /Image"));
-    assert!(String::from_utf8_lossy(&accepted).contains("/Subtype /Image"));
+    // A rejected image is replaced by the broken-image placeholder, so the
+    // 2px source image never reaches the output.
+    let rejected = String::from_utf8_lossy(&rejected);
+    let accepted = String::from_utf8_lossy(&accepted);
+    let width_of = |raw: &str| {
+        raw.split("/Width ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .map(str::to_string)
+    };
+    assert!(rejected.contains("/Subtype /Image"));
+    assert_eq!(width_of(&accepted).as_deref(), Some("2"));
+    assert_ne!(width_of(&rejected).as_deref(), Some("2"));
 }
 
 #[test]
@@ -738,9 +751,10 @@ fn applies_html4_presentational_attributes() {
     let table_style = style_for(&table, &Style::default(), &[]);
     assert_eq!(table_style.background, Some([1.0, 0.0, 0.0]));
     assert!(table_style.border.is_some_and(|border| border.width == 1.0));
-    assert!((table_style.border_spacing - 6.0).abs() < 0.001);
-    assert!((table_style.padding_top_pt() - 4.0).abs() < 0.001);
-    assert!((table_style.width_pt().unwrap() - 200.0).abs() < 0.001);
+    // Bare HTML sizes are pixels: 6px = 4.5pt, 4px = 3pt, 200px = 150pt.
+    assert!((table_style.border_spacing - 4.5).abs() < 0.001);
+    assert!((table_style.padding_top_pt() - 3.0).abs() < 0.001);
+    assert!((table_style.width_pt().unwrap() - 150.0).abs() < 0.001);
 
     let cell = table
         .descendants()
@@ -764,8 +778,146 @@ fn applies_html4_presentational_attributes() {
     let image = image_document.root_element().first_element_child().unwrap();
     let image_style = style_for(&image, &Style::default(), &[]);
     assert_eq!(image_style.vertical_align, VerticalAlign::Top);
-    assert!((image_style.margin_left_pt() - 3.0).abs() < 0.001);
-    assert!((image_style.margin_top_pt() - 5.0).abs() < 0.001);
+    // hspace/vspace are pixels: 3px = 2.25pt, 5px = 3.75pt.
+    assert!((image_style.margin_left_pt() - 2.25).abs() < 0.001);
+    assert!((image_style.margin_top_pt() - 3.75).abs() < 0.001);
+}
+
+#[test]
+fn applies_quotes_to_generated_content() {
+    use html2pdf_rs::css::{Style, apply_declarations, parse_declarations};
+
+    let mut style = Style::default();
+    apply_declarations(
+        &mut style,
+        &parse_declarations("quotes:\"[\" \"]\" \"{\" \"}\""),
+        12.0,
+    );
+    assert_eq!(style.quotes[0], ("[".to_string(), "]".to_string()));
+    assert_eq!(style.quotes[1], ("{".to_string(), "}".to_string()));
+
+    let pdf = html2pdf_rs::render_html(
+        "<style>q{quotes:\"[\" \"]\"}q:before{content:open-quote}q:after{content:close-quote}</style>\
+         <q>Halo</q>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("["));
+    assert!(raw.contains("]"));
+}
+
+#[test]
+fn draws_box_shadow_behind_box() {
+    let plain = String::from_utf8_lossy(&html2pdf_rs::render_html(
+        "<style>div{width:60pt;height:20pt;background:#ffffff}</style><div>x</div>",
+    ))
+    .to_string();
+    let shadowed = String::from_utf8_lossy(&html2pdf_rs::render_html(
+        "<style>div{width:60pt;height:20pt;background:#ffffff;\
+         box-shadow:2pt 3pt 4pt rgba(0,0,0,0.5)}</style><div>x</div>",
+    ))
+    .to_string();
+    let plain_rects = pdf_rects(&plain);
+    let shadow_rects = pdf_rects(&shadowed);
+    assert!(shadow_rects.len() > plain_rects.len());
+    assert!(
+        shadow_rects
+            .iter()
+            .any(|rect| (rect[2] - 64.0).abs() < 0.2 && rect[3] > 14.5)
+    );
+}
+
+#[test]
+fn draws_text_shadow_behind_text() {
+    use html2pdf_rs::css::{Style, apply_declarations, parse_declarations};
+
+    let mut style = Style::default();
+    apply_declarations(
+        &mut style,
+        &parse_declarations("text-shadow:1pt 2pt 3pt red"),
+        12.0,
+    );
+    assert_eq!(style.text_shadow.len(), 1);
+    assert_eq!(style.text_shadow[0].offset_x, 1.0);
+    assert_eq!(style.text_shadow[0].offset_y, 2.0);
+    assert_eq!(style.text_shadow[0].blur, 3.0);
+
+    let plain = String::from_utf8_lossy(&html2pdf_rs::render_html(
+        "<p style=\"color:#000000\">Halo</p>",
+    ))
+    .to_string();
+    let shadowed = String::from_utf8_lossy(&html2pdf_rs::render_html(
+        "<p style=\"color:#000000;text-shadow:1pt 2pt red\">Halo</p>",
+    ))
+    .to_string();
+    assert!(shadowed.matches("Tj").count() > plain.matches("Tj").count());
+}
+
+#[test]
+fn applies_table_layout_and_caption_properties() {
+    use html2pdf_rs::css::{CaptionSide, EmptyCells, Style, TableLayout, style_for};
+    use scraper::{Element, Html};
+
+    let document = Html::parse_fragment(
+        "<table style=\"table-layout:fixed;caption-side:bottom;empty-cells:hide\">\
+         <caption>Judul</caption><tr><td></td></tr></table>",
+    );
+    let table = document.root_element().first_element_child().unwrap();
+    let table_style = style_for(&table, &Style::default(), &[]);
+    assert_eq!(table_style.table_layout, TableLayout::Fixed);
+    assert_eq!(table_style.caption_side, CaptionSide::Bottom);
+    assert_eq!(table_style.empty_cells, EmptyCells::Hide);
+
+    let caption = table
+        .descendants()
+        .filter_map(scraper::ElementRef::wrap)
+        .find(|element| element.value().name() == "caption")
+        .unwrap();
+    let caption_style = style_for(&caption, &table_style, &[]);
+    assert_eq!(caption_style.caption_side, CaptionSide::Bottom);
+
+    let pdf = html2pdf_rs::render_html(
+        "<table style=\"table-layout:fixed;width:200pt\"><tr>\
+         <td style=\"width:60pt\">A</td><td>B</td></tr></table>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    let positions = text_matrices(&raw);
+    assert!(positions.len() >= 2);
+    assert!((positions[1].0 - positions[0].0 - 60.0).abs() < 2.0);
+
+    let pdf = html2pdf_rs::render_html(
+        "<table><caption>Judul Tabel</caption><tr><td>A</td></tr></table>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains("Judul"));
+    assert!(raw.contains("Tabel"));
+}
+
+#[test]
+fn applies_font_shorthand() {
+    use html2pdf_rs::css::{Style, apply_declarations, parse_declarations};
+
+    let mut style = Style::default();
+    apply_declarations(
+        &mut style,
+        &parse_declarations("font:italic bold 16px/1.5 \"Times New Roman\", serif"),
+        12.0,
+    );
+    assert!(style.bold);
+    assert!(style.italic);
+    assert_eq!(style.font_family, "Times New Roman");
+    assert!((style.font_size - 12.0).abs() < 0.001);
+    assert!((style.line_height - 1.5).abs() < 0.001);
+
+    let mut style = Style {
+        bold: true,
+        ..Style::default()
+    };
+    apply_declarations(&mut style, &parse_declarations("font:12pt Arial"), 12.0);
+    assert!(!style.bold);
+    assert!(!style.italic);
+    assert_eq!(style.font_family, "Arial");
+    assert!((style.font_size - 12.0).abs() < 0.001);
+    assert!((style.line_height - 1.2).abs() < 0.001);
 }
 
 #[test]
@@ -2103,4 +2255,120 @@ fn resolves_background_position_length_against_container_height() {
     let shifted = render_at("30pt");
 
     assert!((top - shifted - 30.0).abs() < 1.0);
+}
+
+#[test]
+fn visibility_hidden_hides_text_but_keeps_space() {
+    let pdf = html2pdf_rs::render_html(
+        "<p><span style=\"visibility:hidden\">Ghost</span> Shown</p>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(!raw.contains("(Ghost)"));
+    assert!(raw.contains("(Shown)"));
+}
+
+#[test]
+fn overflow_hidden_clips_content() {
+    let pdf = html2pdf_rs::render_html(
+        "<div style=\"width:100px;overflow:hidden\">Clipped text here</div>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains(" re"));
+    assert!(raw.contains("W\nn"));
+}
+
+#[test]
+fn rotate_transform_emits_rotation_matrix() {
+    let pdf = html2pdf_rs::render_html(
+        "<div style=\"transform:rotate(90deg)\">Turned</div>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(raw.contains(" cm"));
+    assert!(raw.contains("-1 1 "));
+}
+
+#[test]
+fn vertical_align_sub_and_super_shift_baseline() {
+    use html2pdf_rs::css::{Style, VerticalAlign, style_for};
+    use scraper::{Html};
+
+    let document = Html::parse_fragment(
+        "<span style=\"vertical-align:sub\">a</span><span style=\"vertical-align:super\">b</span>",
+    );
+    let root = document.root_element();
+    let mut children = root.children().filter_map(scraper::ElementRef::wrap);
+    let sub = children.next().unwrap();
+    let sup = children.next().unwrap();
+    let sub_style = style_for(&sub, &Style::default(), &[]);
+    let sup_style = style_for(&sup, &Style::default(), &[]);
+    assert_eq!(sub_style.vertical_align, VerticalAlign::Sub);
+    assert_eq!(sup_style.vertical_align, VerticalAlign::Super);
+    assert!(sub_style.baseline_shift < 0.0);
+    assert!(sup_style.baseline_shift > 0.0);
+}
+
+#[test]
+fn soft_hyphen_breaks_long_word_with_hyphen() {
+    let pdf = html2pdf_rs::render_html(
+        "<div style=\"width:30px\">super&shy;kalifragilistik</div>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(!raw.contains("(superkalifragilistik)"));
+    assert!(raw.contains("(super-)"));
+    assert!(raw.contains("(kalifragilistik)"));
+}
+
+#[test]
+fn small_caps_uppercases_lowercase_letters() {
+    let pdf = html2pdf_rs::render_html(
+        "<p style=\"font-variant:small-caps\">hello</p>",
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    assert!(!raw.contains("(hello)"));
+    assert!(raw.contains("(ELLO)") || raw.contains("(HELLO)"));
+}
+
+#[test]
+fn media_type_option_selects_matching_media_rules() {
+    let html = "<style>@media screen{p{color:red}}</style><p>Teks</p>";
+    let base = std::path::Path::new(".");
+    let screen = html2pdf_rs::Options::default().media_type("screen");
+    let raw = String::from_utf8_lossy(&html2pdf_rs::render_html_with_options(html, base, &screen))
+        .into_owned();
+    assert!(raw.contains("1 0 0 rg"));
+
+    let print = html2pdf_rs::Options::default().media_type("print");
+    let raw = String::from_utf8_lossy(&html2pdf_rs::render_html_with_options(html, base, &print))
+        .into_owned();
+    assert!(!raw.contains("1 0 0 rg"));
+}
+
+#[test]
+fn font_subsetting_shrinks_embedded_truetype() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let html = "<style>@font-face{font-family:F;src:url('DejaVuSans.woff2');}\
+                p{font-family:F}</style><p>Hi</p>";
+    let subset = html2pdf_rs::render_html_with_options(
+        html,
+        &fixtures,
+        &html2pdf_rs::Options::default(),
+    );
+    let full = html2pdf_rs::render_html_with_options(
+        html,
+        &fixtures,
+        &html2pdf_rs::Options::default().no_font_subsetting(),
+    );
+    assert!(subset.len() < full.len());
+}
+
+#[test]
+fn debug_layout_draws_extra_boxes() {
+    let html = "<p>Box</p>";
+    let plain = html2pdf_rs::render_html(html);
+    let debug = html2pdf_rs::render_html_with_options(
+        html,
+        std::path::Path::new("."),
+        &html2pdf_rs::Options::default().debug_layout(),
+    );
+    assert_ne!(plain, debug);
 }

@@ -5,17 +5,25 @@ use std::sync::OnceLock;
 
 use scraper::{ElementRef, Html, Selector};
 use ttf_parser::Face;
+use unicode_bidi::{BidiInfo, Level};
 
 use crate::css::{
     BackgroundAttachment, BackgroundBox, BackgroundRepeat, BackgroundSize, BorderCollapse,
-    BorderSpec, BorderStyle, BreakInside, Clear, CounterStyle, CounterSystem, Display, Float,
-    FontFace, Length, ListStyle, MediaContext, OutlineSpec, PageBreak, PageRules, Position,
-    PseudoElement, Rule, Style, TextAlign, TextTransform, VerticalAlign, WhiteSpace, WordBreak,
-    parse_counter_styles, parse_font_faces, parse_length, parse_page_rules, parse_styles,
-    pseudo_style_for, px_scale, style_for,
+    BorderSpec, BorderStyle, BoxShadow, BreakInside, CaptionSide, Clear, CounterStyle,
+    CounterSystem, Display, EmptyCells, Float, FontFace, Length, ListStyle, MediaContext,
+    OutlineSpec, PageBreak, PageRules, Position, PseudoElement, Rule, Style, TableLayout,
+    TextAlign, TextTransform, TransformOp, VerticalAlign, WhiteSpace, WordBreak,
+    parse_counter_styles,
+    parse_font_faces, parse_length, parse_page_rules, parse_styles, pseudo_style_for, px_scale,
+    style_for,
 };
 use crate::{Options, PageTextLocation, ResourcePolicy, read_bytes};
 
+const SOFT_HYPHEN: char = '\u{AD}';
+/// dompdf's placeholder for images that cannot be loaded.
+const BROKEN_IMAGE_PNG: &[u8] = include_bytes!("../../lib/res/broken_image.png");
+/// Lowercase letters in `font-variant: small-caps` render at this fraction of the font size.
+const SMALL_CAPS_SCALE: f32 = 0.8;
 const AFM_HELVETICA_REGULAR: &str = include_str!("../../lib/fonts/Helvetica.afm");
 const AFM_HELVETICA_BOLD: &str = include_str!("../../lib/fonts/Helvetica-Bold.afm");
 const AFM_HELVETICA_OBLIQUE: &str = include_str!("../../lib/fonts/Helvetica-Oblique.afm");
@@ -361,12 +369,16 @@ pub struct Run {
     pub size: f32,
     pub color: [f32; 3],
     pub alpha: f32,
+    pub text_shadow: Vec<BoxShadow>,
     pub underline: bool,
     pub overline: bool,
     pub line_through: bool,
     pub link: Option<String>,
     pub spacing: f32,
     pub width: f32,
+    /// Baseline shift from `vertical-align` in points (positive raises the text).
+    pub rise: f32,
+    pub visible: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -375,6 +387,7 @@ pub struct ImageItem {
     pub width: f32,
     pub height: f32,
     pub link: Option<String>,
+    pub visible: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -382,6 +395,7 @@ pub struct FormItem {
     pub control: FormControl,
     pub width: f32,
     pub height: f32,
+    pub visible: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -518,6 +532,7 @@ struct BlockStyle {
     background_position_x_is_length: bool,
     background_position_y_is_length: bool,
     border: Option<BorderSpec>,
+    box_shadow: Vec<BoxShadow>,
     outline: Option<OutlineSpec>,
     padding_top: f32,
     padding_right: f32,
@@ -531,11 +546,43 @@ struct BlockStyle {
     bottom_collapsible: bool,
     opacity: f32,
     border_radius: [f32; 4],
+    /// Border plus padding on the left: lines start this far inside the border box.
+    inset_left: f32,
+    /// Border-box geometry in line space, recorded when the block starts.
+    box_left: f32,
+    box_top: f32,
+    box_width: f32,
+    hidden: bool,
+    rtl: bool,
+    overflow_hidden: bool,
+    transform: Vec<TransformOp>,
+    transform_origin: [Length; 2],
+    font_size: f32,
+    px_scale: f32,
+    /// First page and line index that belong to this block.
+    start: (usize, usize),
+    /// Values to restore when the block ends.
+    saved_max_width: f32,
+    saved_align: TextAlign,
 }
 
 impl Default for BlockStyle {
     fn default() -> Self {
         Self {
+            inset_left: 0.0,
+            box_left: 0.0,
+            box_top: 0.0,
+            box_width: 0.0,
+            hidden: false,
+            rtl: false,
+            overflow_hidden: false,
+            transform: Vec::new(),
+            transform_origin: [Length::default(), Length::default()],
+            font_size: 12.0,
+            px_scale: 1.0,
+            start: (0, 0),
+            saved_max_width: 0.0,
+            saved_align: TextAlign::Left,
             background: None,
             background_alpha: 1.0,
             background_image: None,
@@ -549,6 +596,7 @@ impl Default for BlockStyle {
             background_position_x_is_length: false,
             background_position_y_is_length: false,
             border: None,
+            box_shadow: Vec::new(),
             outline: None,
             padding_top: 0.0,
             padding_right: 0.0,
@@ -599,6 +647,65 @@ fn combined_page_break(previous_after: PageBreak, before: PageBreak) -> PageBrea
     }
 }
 
+/// Border widths of a style in the order top, right, bottom, left. Only sides that
+/// draw a border count.
+fn border_widths(style: &Style) -> [f32; 4] {
+    match style.border {
+        Some(border) => [
+            if border.top { border.width } else { 0.0 },
+            if border.right { border.width } else { 0.0 },
+            if border.bottom { border.width } else { 0.0 },
+            if border.left { border.width } else { 0.0 },
+        ],
+        None => [0.0; 4],
+    }
+}
+
+/// Multiplies two affine matrices in `[a, b, c, d, e, f]` form, applying `b` first.
+fn multiply_affine(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    [
+        a[0] * b[0] + a[2] * b[1],
+        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],
+        a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4],
+        a[1] * b[4] + a[3] * b[5] + a[5],
+    ]
+}
+
+/// Combines a CSS transform list into one CSS-space affine matrix. Percentages
+/// in `translate` resolve against the box `width` and `height`.
+fn transform_matrix(
+    ops: &[TransformOp],
+    width: f32,
+    height: f32,
+    font_size: f32,
+    px_scale: f32,
+) -> [f32; 6] {
+    let mut matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    for op in ops {
+        let step = match *op {
+            TransformOp::Matrix(values) => values,
+            TransformOp::Translate(x, y) => [
+                1.0,
+                0.0,
+                0.0,
+                1.0,
+                x.resolve_with_size(font_size, width, px_scale),
+                y.resolve_with_size(font_size, height, px_scale),
+            ],
+            TransformOp::Scale(sx, sy) => [sx, 0.0, 0.0, sy, 0.0, 0.0],
+            TransformOp::Rotate(angle) => {
+                let (sin, cos) = angle.sin_cos();
+                [cos, sin, -sin, cos, 0.0, 0.0]
+            }
+            TransformOp::Skew(x, y) => [1.0, y.tan(), x.tan(), 1.0, 0.0, 0.0],
+        };
+        matrix = multiply_affine(matrix, step);
+    }
+    matrix
+}
+
 fn collapse_margin(first: f32, second: f32) -> f32 {
     if first < 0.0 && second < 0.0 {
         first.min(second)
@@ -619,6 +726,22 @@ pub enum StructureRole {
     Heading5,
     Heading6,
     ListItem,
+}
+
+/// Graphics-state effect applied to a line and everything it belongs to. Effects
+/// are listed outermost block first, so the PDF writer can apply them in order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    /// CSS-space (y down) affine matrix `[a, b, c, d, e, f]` about `origin`, in the
+    /// same coordinate space as `Line::left`/`Line::top` (relative to the margins).
+    Transform { origin: [f32; 2], matrix: [f32; 6] },
+    /// Rectangle in the same space as `Line::left`/`Line::top`.
+    Clip {
+        left: f32,
+        top: f32,
+        width: f32,
+        height: f32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -645,6 +768,7 @@ pub struct Line {
     pub background_position_y_is_length: bool,
     pub background_width: Option<f32>,
     pub border: Option<BorderSpec>,
+    pub box_shadow: Vec<BoxShadow>,
     pub outline: Option<OutlineSpec>,
     pub padding_top: f32,
     pub padding_right: f32,
@@ -654,6 +778,16 @@ pub struct Line {
     pub border_radius: [f32; 4],
     pub links: Vec<LinkRect>,
     pub struct_role: StructureRole,
+    /// Horizontal inset (border plus padding of the owning block) between the
+    /// border box at `left` and where text starts.
+    pub text_inset: f32,
+    /// Width that `text-align` centers and right-aligns against. `None` keeps the
+    /// page content width.
+    pub align_width: Option<f32>,
+    /// `false` when the owning block has `visibility: hidden`. Hidden items still
+    /// take up space.
+    pub visible: bool,
+    pub effects: Vec<Effect>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -706,6 +840,39 @@ pub struct ImageAsset {
     pub height: u32,
     pub pixels: Vec<u8>,
     pub alpha: Option<Vec<u8>>,
+    /// Vector drawing for SVG sources. Inline SVG is drawn from this so it stays
+    /// sharp; `pixels` is the raster fallback used for backgrounds and lists.
+    pub vector: Option<VectorImage>,
+}
+
+/// A parsed SVG drawing in CSS pixels, with transforms already applied.
+#[derive(Clone, Debug)]
+pub struct VectorImage {
+    pub width: f32,
+    pub height: f32,
+    pub paths: Vec<VectorPath>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VectorPath {
+    pub segments: Vec<VectorSegment>,
+    pub fill: Option<VectorPaint>,
+    pub even_odd: bool,
+    pub stroke: Option<(VectorPaint, f32)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct VectorPaint {
+    pub color: [f32; 3],
+    pub alpha: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum VectorSegment {
+    Move([f32; 2]),
+    Line([f32; 2]),
+    Cubic([f32; 2], [f32; 2], [f32; 2]),
+    Close,
 }
 
 impl ImageAsset {
@@ -771,6 +938,8 @@ pub struct Document {
     pub pdf_a: bool,
     pub pdf_ua: bool,
     pub px_scale: f32,
+    pub debug_layout: bool,
+    pub font_subsetting: bool,
 }
 
 impl Document {
@@ -806,7 +975,7 @@ impl Document {
         }
         let mut options = options.clone();
         let provisional_media = MediaContext {
-            media_type: "print".to_string(),
+            media_type: options.media_type.clone(),
             width: options.width * options.dpi / 72.0,
             height: options.height * options.dpi / 72.0,
         };
@@ -828,7 +997,7 @@ impl Document {
             options.margin = margin;
         }
         let media = MediaContext {
-            media_type: "print".to_string(),
+            media_type: options.media_type.clone(),
             width: options.width * options.dpi / 72.0,
             height: options.height * options.dpi / 72.0,
         };
@@ -840,6 +1009,7 @@ impl Document {
             px_scale: px_scale(options.dpi),
             containing_width: (options.width - 2.0 * options.margin).max(1.0),
             containing_height: (options.height - 2.0 * options.margin).max(1.0),
+            line_height: options.font_height_ratio,
             ..Style::default()
         };
         let geometry = PageGeometry::uniform(options.width, options.height, options.margin);
@@ -861,6 +1031,9 @@ impl Document {
         collector.apply_geometry(initial_geometry);
 
         collector.load_fonts(&font_faces);
+        if let Some(dir) = &options.font_dir {
+            collector.load_font_dir(Path::new(dir));
+        }
         walk(
             parsed.root_element(),
             &base_style,
@@ -892,6 +1065,8 @@ impl Document {
             pdf_a: options.pdf_a,
             pdf_ua: options.pdf_ua,
             px_scale: base_style.px_scale,
+            debug_layout: options.debug_layout,
+            font_subsetting: options.font_subsetting,
         }
     }
 }
@@ -1204,6 +1379,100 @@ struct ListState {
     step: i64,
 }
 
+/// Reorders a line's items from logical to visual order using the Unicode
+/// bidirectional algorithm (rules L1-L2). Each item is a whole run, so text
+/// inside one item keeps its characters in order. Lines with no right-to-left
+/// content and a left-to-right base are returned unchanged.
+fn visual_order(items: Vec<InlineItem>, rtl: bool) -> Vec<InlineItem> {
+    if items.len() < 2 {
+        return items;
+    }
+
+    let mut text = String::new();
+    let mut starts = Vec::with_capacity(items.len());
+    for item in &items {
+        starts.push(text.len());
+        match item {
+            InlineItem::Text(run) => text.push_str(&run.text),
+            // Images and form controls behave as neutral characters.
+            InlineItem::Image(_) | InlineItem::Form(_) => text.push('\u{FFFC}'),
+        }
+    }
+
+    let base = if rtl { Level::rtl() } else { Level::ltr() };
+    let info = BidiInfo::new(&text, Some(base));
+    let levels: Vec<u8> = starts
+        .iter()
+        .map(|&start| {
+            info.levels
+                .get(start)
+                .map_or(base.number(), |level| level.number())
+        })
+        .collect();
+
+    let highest = levels.iter().copied().max().unwrap_or(0);
+    let Some(lowest_odd) = levels.iter().copied().filter(|level| level % 2 == 1).min() else {
+        return items;
+    };
+    if highest == 0 {
+        return items;
+    }
+
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    for level in (lowest_odd..=highest).rev() {
+        let mut index = 0;
+        while index < order.len() {
+            if levels[order[index]] >= level {
+                let start = index;
+                while index < order.len() && levels[order[index]] >= level {
+                    index += 1;
+                }
+                order[start..index].reverse();
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    let mut slots: Vec<Option<InlineItem>> = items.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|index| slots[index].take())
+        .collect()
+}
+
+/// Splits a word for `font-variant: small-caps`. Lowercase letters become
+/// uppercase at a reduced size; other characters keep the original style.
+/// Returns nothing when the word has no lowercase letters.
+fn small_caps_pieces(word: &str, style: &Style) -> Vec<(String, Style)> {
+    if !word.chars().any(char::is_lowercase) {
+        return Vec::new();
+    }
+    let mut small = style.clone();
+    small.font_size = style.font_size * SMALL_CAPS_SCALE;
+
+    let mut pieces: Vec<(String, bool)> = Vec::new();
+    for ch in word.chars() {
+        let lower = ch.is_lowercase();
+        let text = if lower {
+            ch.to_uppercase().collect::<String>()
+        } else {
+            ch.to_string()
+        };
+        match pieces.last_mut() {
+            Some((last, last_lower)) if *last_lower == lower => last.push_str(&text),
+            _ => pieces.push((text, lower)),
+        }
+    }
+    pieces
+        .into_iter()
+        .map(|(text, lower)| {
+            let piece_style = if lower { small.clone() } else { style.clone() };
+            (text, piece_style)
+        })
+        .collect()
+}
+
 struct Collector {
     pages: Vec<Page>,
     anchors: Vec<Anchor>,
@@ -1456,6 +1725,9 @@ impl Collector {
         if line.border.is_none() {
             line.border = self.block.border;
         }
+        if line.box_shadow.is_empty() {
+            line.box_shadow = self.block.box_shadow.clone();
+        }
         if line.outline.is_none() {
             line.outline = self.block.outline;
         }
@@ -1463,8 +1735,13 @@ impl Collector {
         if line.border_radius.iter().all(|radius| *radius == 0.0) {
             line.border_radius = self.block.border_radius;
         }
+        if self.block.hidden {
+            line.visible = false;
+        }
         if line.background_width.is_none()
-            && (self.block.background.is_some() || self.block.background_image.is_some())
+            && (self.block.background.is_some()
+                || self.block.background_image.is_some()
+                || self.block.border.is_some())
         {
             let border_extra = self
                 .block
@@ -1474,13 +1751,14 @@ impl Collector {
                         + (if border.right { border.width } else { 0.0 })
                 })
                 .unwrap_or(0.0);
+            let padding_extra = self.block.padding_left + self.block.padding_right + border_extra;
+            // `max_width` already excludes margins, border and padding, so an
+            // auto-width block's border box is the content plus those sides.
             let width = self
                 .block
                 .content_width
-                .map(|width| {
-                    width + self.block.padding_left + self.block.padding_right + border_extra
-                })
-                .unwrap_or(self.max_width);
+                .map(|width| width + padding_extra)
+                .unwrap_or(self.max_width + padding_extra);
             line.background_width = Some(width);
         }
         if line.links.is_empty() {
@@ -1535,7 +1813,7 @@ impl Collector {
         }
 
         let line = Line {
-            items: std::mem::take(&mut self.current),
+            items: visual_order(std::mem::take(&mut self.current), self.block.rtl),
             width: self.width,
             height: self.height.max(12.0),
             space_before: self.pending_before,
@@ -1557,6 +1835,7 @@ impl Collector {
             background_position_y_is_length: false,
             background_width: None,
             border: None,
+            box_shadow: Vec::new(),
             outline: None,
             padding_top: 0.0,
             padding_right: 0.0,
@@ -1566,6 +1845,10 @@ impl Collector {
             border_radius: [0.0; 4],
             links: Vec::new(),
             struct_role: self.struct_role,
+            text_inset: self.block.inset_left,
+            align_width: Some(self.block.content_width.unwrap_or(self.max_width)),
+            visible: !self.block.hidden,
+            effects: Vec::new(),
         };
 
         self.width = 0.0;
@@ -1575,6 +1858,8 @@ impl Collector {
     }
 
     fn start_block(&mut self, style: &Style, break_before: PageBreak) {
+        // The enclosing block's content box is where this block's margin starts.
+        let parent_inset = self.block.inset_left;
         let previous_bottom = if self.current.is_empty() {
             std::mem::replace(&mut self.pending_after, 0.0)
         } else {
@@ -1587,12 +1872,21 @@ impl Collector {
             used_top = collapse_margin(self.block.margin_top, used_top);
         }
         self.pending_before += used_top;
+        let [border_top, border_right, _, border_left] = border_widths(style);
+        let padding_top = style.padding_top_pt();
+        let padding_left = style.padding_left_pt();
+        let padding_right = style.padding_right_pt();
+        self.pending_before += border_top + padding_top;
         self.block.top_collapsible = false;
         self.break_stack
             .push(BlockBreakState::from_style(style, break_before));
         self.style_stack.push(self.block.clone());
         self.block.cursor_start = self.cursor;
         self.block.content_width = style.width_pt();
+        self.block.start = (
+            self.pages.len().saturating_sub(1),
+            self.pages.last().map_or(0, |page| page.lines.len()),
+        );
         let mut reset_names = Vec::new();
         for (name, value) in &style.counter_reset {
             self.counters.entry(name.clone()).or_default().push(*value);
@@ -1614,6 +1908,7 @@ impl Collector {
         increment_counter(&mut self.counters, style);
         self.reset_stack.push(reset_names);
         self.offset_stack.push((self.offset_x, self.offset_y));
+        self.offset_x += parent_inset + style.margin_left_pt();
         if style.position == Position::Relative {
             let dx = if let Some(left) = style.offset_left {
                 left.resolve_with(style.font_size, style.px_scale)
@@ -1634,13 +1929,37 @@ impl Collector {
             self.offset_x += dx;
             self.offset_y += dy;
         }
-        if style.background.is_some() {
-            self.block.background = style.background;
-            self.block.background_alpha = style.background_alpha;
-        }
-        if let Some(url) = &style.background_image {
-            self.block.background_image = self.load_image_index(url);
-        }
+        // Background, border and outline belong to this block only: reset them
+        // from the style so children do not inherit the parent's painting.
+        self.block.background = style.background;
+        self.block.background_alpha = style.background_alpha;
+        self.block.background_image = style
+            .background_image
+            .as_deref()
+            .and_then(|url| self.load_image_index(url));
+        self.block.border = style.border;
+        self.block.hidden = style.visibility_hidden;
+        self.block.rtl = style.rtl;
+        self.block.overflow_hidden = style.overflow_hidden;
+        self.block.transform = style.transform.clone();
+        self.block.transform_origin = style.transform_origin;
+        self.block.font_size = style.font_size;
+        self.block.px_scale = style.px_scale;
+        self.block.inset_left = border_left + padding_left;
+        self.block.box_left = self.offset_x;
+        self.block.box_top = self.cursor + self.offset_y + self.pending_before
+            - border_top
+            - padding_top;
+        self.block.saved_align = self.align;
+        self.block.saved_max_width = self.max_width;
+        let horizontal_extra = border_left + border_right + padding_left + padding_right;
+        self.max_width = match style.width_pt() {
+            Some(width) => width,
+            None => (self.max_width - style.margin_left_pt() - style.margin_right_pt()
+                - horizontal_extra)
+                .max(1.0),
+        };
+        self.block.box_width = self.max_width + horizontal_extra;
         self.block.background_repeat = style.background_repeat;
         self.block.background_size = style.background_size;
         self.block.background_attachment = style.background_attachment;
@@ -1654,16 +1973,10 @@ impl Collector {
         self.block.padding_right = style.padding_right_pt();
         self.block.padding_bottom = style.padding_bottom_pt();
         self.block.padding_left = style.padding_left_pt();
-        if style.border.is_some() {
-            self.block.border = style.border;
-        }
-        if style.outline.is_some() {
-            self.block.outline = style.outline;
-        }
+        self.block.box_shadow = style.box_shadow.clone();
+        self.block.outline = style.outline;
         self.block.opacity *= style.opacity;
-        if style.border_radius.iter().any(|radius| *radius > 0.0) {
-            self.block.border_radius = style.border_radius;
-        }
+        self.block.border_radius = style.border_radius;
         let in_flow = !matches!(style.position, Position::Absolute | Position::Fixed)
             && style.float == Float::None;
         let no_top_border = !style
@@ -1680,7 +1993,12 @@ impl Collector {
         self.block.bottom_collapsible =
             in_flow && style.padding_bottom_pt() == 0.0 && no_bottom_border;
         self.pending_indent = style.text_indent_pt();
-        self.align = style.text_align;
+        // With no `text-align`, right-to-left text starts on the right.
+        self.align = if style.rtl && style.text_align == TextAlign::Left {
+            TextAlign::Right
+        } else {
+            style.text_align
+        };
     }
 
     fn end_block(&mut self, style: &Style) {
@@ -1695,6 +2013,13 @@ impl Collector {
                 self.cursor += extra;
             }
         }
+        let [_, _, border_bottom, _] = border_widths(style);
+        let padding_bottom = style.padding_bottom_pt();
+        let bottom_extra = border_bottom + padding_bottom;
+        if bottom_extra > 0.0 {
+            self.cursor += bottom_extra;
+        }
+        self.apply_block_effects(style);
         let margin = style.margin_bottom_pt();
         if self.block.bottom_collapsible {
             self.pending_after = collapse_margin(self.pending_after, margin);
@@ -1703,6 +2028,8 @@ impl Collector {
             self.pending_after = margin;
         }
         self.break_stack.pop();
+        self.align = self.block.saved_align;
+        self.max_width = self.block.saved_max_width;
         if let Some(block) = self.style_stack.pop() {
             self.block = block;
         }
@@ -1719,6 +2046,61 @@ impl Collector {
         if let Some((x, y)) = self.offset_stack.pop() {
             self.offset_x = x;
             self.offset_y = y;
+        }
+    }
+
+    /// Attaches `transform` and `overflow: hidden` to every line emitted since the
+    /// block started. Called before the block's state is popped.
+    fn apply_block_effects(&mut self, style: &Style) {
+        let has_transform = !self.block.transform.is_empty();
+        let clips = self.block.overflow_hidden;
+        if !has_transform && !clips {
+            return;
+        }
+
+        let left = self.block.box_left;
+        let top = self.block.box_top;
+        let width = self.block.box_width;
+        let height = match style.height_pt() {
+            Some(content) => {
+                let [border_top, _, border_bottom, _] = border_widths(style);
+                content
+                    + border_top
+                    + border_bottom
+                    + style.padding_top_pt()
+                    + style.padding_bottom_pt()
+            }
+            None => (self.cursor + self.offset_y - top).max(0.0),
+        };
+
+        let font_size = self.block.font_size;
+        let px_scale = self.block.px_scale;
+        let mut prefix = Vec::new();
+        if has_transform {
+            let matrix = transform_matrix(&self.block.transform, width, height, font_size, px_scale);
+            let origin = self.block.transform_origin;
+            let origin_x = origin[0].resolve_with_size(font_size, width, px_scale);
+            let origin_y = origin[1].resolve_with_size(font_size, height, px_scale);
+            prefix.push(Effect::Transform {
+                origin: [left + origin_x, top + origin_y],
+                matrix,
+            });
+        }
+        if clips {
+            prefix.push(Effect::Clip {
+                left,
+                top,
+                width,
+                height,
+            });
+        }
+
+        let (start_page, start_line) = self.block.start;
+        for (index, page) in self.pages.iter_mut().enumerate().skip(start_page) {
+            let skip = if index == start_page { start_line } else { 0 };
+            for line in page.lines.iter_mut().skip(skip) {
+                line.effects.splice(0..0, prefix.iter().cloned());
+            }
         }
     }
 
@@ -1836,7 +2218,24 @@ impl Collector {
         let line_height = style.font_size * style.line_height;
         for word in text.split_whitespace() {
             self.prepare_line(line_height);
-            let word_width = self.text_width(word, style);
+            if word.contains(SOFT_HYPHEN) {
+                self.push_soft_hyphen_word(word, style, line_height, wrap, space_width);
+                self.height = self.height.max(style.font_size * style.line_height);
+                continue;
+            }
+            let pieces = if style.small_caps {
+                small_caps_pieces(word, style)
+            } else {
+                Vec::new()
+            };
+            let word_width = if pieces.is_empty() {
+                self.text_width(word, style)
+            } else {
+                pieces
+                    .iter()
+                    .map(|(piece, piece_style)| self.text_width(piece, piece_style))
+                    .sum()
+            };
             let extra = if self.current.is_empty() {
                 0.0
             } else {
@@ -1861,10 +2260,90 @@ impl Collector {
             );
             if wrap && breakable && self.width + word_width > self.line_max_width {
                 self.push_wrapped_word(word, style, line_height);
-            } else {
+            } else if pieces.is_empty() {
                 self.push_run(word, style, word_width);
+            } else {
+                for (piece, piece_style) in &pieces {
+                    let width = self.text_width(piece, piece_style);
+                    self.push_run(piece, piece_style, width);
+                }
             }
             self.height = self.height.max(style.font_size * style.line_height);
+        }
+    }
+
+    /// Lays out a word containing soft hyphens. The hyphens render as nothing
+    /// unless the word breaks at one, in which case the part before it ends the
+    /// line with a visible `-`.
+    fn push_soft_hyphen_word(
+        &mut self,
+        word: &str,
+        style: &Style,
+        line_height: f32,
+        wrap: bool,
+        space_width: f32,
+    ) {
+        let mut rest = word.to_string();
+        let mut needs_space = !self.current.is_empty();
+        loop {
+            let visible = rest.replace(SOFT_HYPHEN, "");
+            let space = if needs_space { space_width } else { 0.0 };
+            let fits = !wrap
+                || self.width + space + self.text_width(&visible, style) <= self.line_max_width;
+            if fits {
+                if needs_space {
+                    self.push_run(" ", style, space_width);
+                }
+                let width = self.text_width(&visible, style);
+                self.push_run(&visible, style, width);
+                return;
+            }
+
+            let mut best: Option<(usize, String)> = None;
+            for (index, _) in rest.match_indices(SOFT_HYPHEN) {
+                let candidate = format!("{}-", rest[..index].replace(SOFT_HYPHEN, ""));
+                let candidate_width = self.text_width(&candidate, style);
+                if self.width + space + candidate_width <= self.line_max_width {
+                    best = Some((index + SOFT_HYPHEN.len_utf8(), candidate));
+                }
+            }
+
+            if best.is_none() {
+                if !self.current.is_empty() {
+                    // No break fits after the existing text: start a new line and retry.
+                    self.flush_line();
+                    self.prepare_line(line_height);
+                    needs_space = false;
+                    continue;
+                }
+                // Nothing fits even on an empty line: break at the first hyphenation point.
+                if let Some(index) = rest.find(SOFT_HYPHEN) {
+                    let head = rest[..index].replace(SOFT_HYPHEN, "");
+                    best = Some((index + SOFT_HYPHEN.len_utf8(), format!("{head}-")));
+                }
+            }
+
+            match best {
+                Some((after, candidate)) => {
+                    if needs_space {
+                        self.push_run(" ", style, space_width);
+                    }
+                    let width = self.text_width(&candidate, style);
+                    self.push_run(&candidate, style, width);
+                    self.flush_line();
+                    self.prepare_line(line_height);
+                    rest = rest[after..].to_string();
+                    needs_space = false;
+                    if rest.is_empty() {
+                        return;
+                    }
+                }
+                None => {
+                    let width = self.text_width(&visible, style);
+                    self.push_run(&visible, style, width);
+                    return;
+                }
+            }
         }
     }
 
@@ -1928,12 +2407,15 @@ impl Collector {
             size: style.font_size,
             color: style.color,
             alpha: style.color_alpha,
+            text_shadow: style.text_shadow.clone(),
             underline: style.underline,
             overline: style.overline,
             line_through: style.line_through,
             link: self.link.clone(),
             spacing: style.letter_spacing_pt(),
             width,
+            rise: style.baseline_shift,
+            visible: !style.visibility_hidden,
         }));
         self.width += width;
     }
@@ -1976,12 +2458,34 @@ impl Collector {
         attr_height: Option<f32>,
         style: &Style,
     ) {
-        let Some(index) = self.load_image_index(src) else {
-            self.push_text(alt, style);
-            return;
+        let index = match self.load_image_index(src) {
+            Some(index) => index,
+            // Like dompdf, a missing or unreadable image shows the broken-image
+            // placeholder at the same size. Fall back to the alt text only when the
+            // placeholder itself cannot be decoded.
+            None => match self.broken_image_index() {
+                Some(index) => index,
+                None => {
+                    self.push_text(alt, style);
+                    return;
+                }
+            },
         };
 
         self.push_image_item(index, attr_width, attr_height, style);
+    }
+
+    fn broken_image_index(&mut self) -> Option<usize> {
+        const KEY: &str = "\u{0}broken-image";
+        if let Some(cached) = self.image_cache.get(KEY) {
+            return *cached;
+        }
+        let loaded = load_image_bytes(BROKEN_IMAGE_PNG).map(|asset| {
+            self.images.push(asset);
+            self.images.len() - 1
+        });
+        self.image_cache.insert(KEY.to_string(), loaded);
+        loaded
     }
 
     fn push_image_item(
@@ -2013,6 +2517,7 @@ impl Collector {
             width,
             height,
             link: self.link.clone(),
+            visible: !style.visibility_hidden,
         }));
         self.width += width;
         self.height = self
@@ -2032,6 +2537,7 @@ impl Collector {
             control,
             width,
             height,
+            visible: !style.visibility_hidden,
         }));
         self.width += width;
         self.height = self
@@ -2045,6 +2551,61 @@ impl Collector {
             if let Some(font) = load_pdf_a_font(bold, italic) {
                 self.fonts.push(font);
             }
+        }
+    }
+
+    /// Registers every font file in `dir` under the family name stored in the
+    /// font. Fonts already loaded through `@font-face` keep precedence.
+    fn load_font_dir(&mut self, dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| {
+                            matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "ttf" | "otf" | "woff" | "woff2"
+                            )
+                        })
+            })
+            .collect::<Vec<_>>();
+        paths.sort();
+
+        for path in paths {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Some(decoded) = decode_font_bytes(&bytes) else {
+                continue;
+            };
+            let Ok(face) = Face::parse(&decoded, 0) else {
+                continue;
+            };
+            let Some(family) = face
+                .names()
+                .into_iter()
+                .find(|name| name.name_id == ttf_parser::name_id::FAMILY && name.is_unicode())
+                .and_then(|name| name.to_string())
+            else {
+                continue;
+            };
+            let bold = face.is_bold();
+            let italic = face.is_italic();
+            let key = format!("{}|{}|{}", family.to_ascii_lowercase(), bold, italic);
+            if self.font_cache.contains_key(&key) {
+                continue;
+            }
+            let loaded = load_font(&family, &bytes, bold, italic).map(|font| {
+                self.fonts.push(font);
+                self.fonts.len() - 1
+            });
+            self.font_cache.insert(key, loaded);
         }
     }
 
@@ -2088,6 +2649,7 @@ fn load_image_bytes(bytes: &[u8]) -> Option<ImageAsset> {
         height,
         pixels,
         alpha: has_alpha.then_some(alpha),
+        vector: None,
     })
 }
 
@@ -2102,7 +2664,147 @@ fn render_svg(svg: &str) -> Option<ImageAsset> {
         resvg::tiny_skia::Transform::default(),
         &mut pixmap.as_mut(),
     );
-    load_image_bytes(&pixmap.encode_png().ok()?)
+    let mut asset = load_image_bytes(&pixmap.encode_png().ok()?)?;
+    asset.vector = Some(vector_svg(&tree));
+    Some(asset)
+}
+
+/// Converts an SVG tree into paths. Gradients use their first stop colour, and
+/// clip paths, masks, filters, images and text are not drawn, so the result
+/// approximates the raster output.
+fn vector_svg(tree: &resvg::usvg::Tree) -> VectorImage {
+    let size = tree.size();
+    let mut paths = Vec::new();
+    collect_vector_paths(tree.root(), 1.0, &mut paths);
+    VectorImage {
+        width: size.width(),
+        height: size.height(),
+        paths,
+    }
+}
+
+fn collect_vector_paths(
+    group: &resvg::usvg::Group,
+    parent_alpha: f32,
+    paths: &mut Vec<VectorPath>,
+) {
+    use resvg::usvg::Node;
+
+    let alpha = parent_alpha * group.opacity().get();
+    for node in group.children() {
+        match node {
+            Node::Group(child) => collect_vector_paths(child, alpha, paths),
+            Node::Path(path) => {
+                if let Some(vector) = vector_path(path, alpha) {
+                    paths.push(vector);
+                }
+            }
+            Node::Image(_) | Node::Text(_) => {}
+        }
+    }
+}
+
+fn vector_path(path: &resvg::usvg::Path, group_alpha: f32) -> Option<VectorPath> {
+    use resvg::usvg::FillRule;
+
+    if !path.is_visible() {
+        return None;
+    }
+    let transform = path.abs_transform();
+    let mut segments = Vec::new();
+    let mut current = [0.0f32; 2];
+    let mut start = [0.0f32; 2];
+    let map = |x: f32, y: f32| -> [f32; 2] {
+        [
+            transform.sx * x + transform.kx * y + transform.tx,
+            transform.ky * x + transform.sy * y + transform.ty,
+        ]
+    };
+    for segment in path.data().segments() {
+        use resvg::tiny_skia::PathSegment;
+        match segment {
+            PathSegment::MoveTo(point) => {
+                current = map(point.x, point.y);
+                start = current;
+                segments.push(VectorSegment::Move(current));
+            }
+            PathSegment::LineTo(point) => {
+                current = map(point.x, point.y);
+                segments.push(VectorSegment::Line(current));
+            }
+            PathSegment::QuadTo(control, end) => {
+                // Elevate the quadratic curve to a cubic one.
+                let control = map(control.x, control.y);
+                let end = map(end.x, end.y);
+                let first = [
+                    current[0] + 2.0 / 3.0 * (control[0] - current[0]),
+                    current[1] + 2.0 / 3.0 * (control[1] - current[1]),
+                ];
+                let second = [
+                    end[0] + 2.0 / 3.0 * (control[0] - end[0]),
+                    end[1] + 2.0 / 3.0 * (control[1] - end[1]),
+                ];
+                segments.push(VectorSegment::Cubic(first, second, end));
+                current = end;
+            }
+            PathSegment::CubicTo(first, second, end) => {
+                let first = map(first.x, first.y);
+                let second = map(second.x, second.y);
+                let end = map(end.x, end.y);
+                segments.push(VectorSegment::Cubic(first, second, end));
+                current = end;
+            }
+            PathSegment::Close => {
+                segments.push(VectorSegment::Close);
+                current = start;
+            }
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+
+    let scale = (transform.sx * transform.sy - transform.kx * transform.ky)
+        .abs()
+        .sqrt();
+    let fill = path
+        .fill()
+        .and_then(|fill| vector_paint(fill.paint(), fill.opacity().get() * group_alpha));
+    let even_odd = path
+        .fill()
+        .is_some_and(|fill| fill.rule() == FillRule::EvenOdd);
+    let stroke = path.stroke().and_then(|stroke| {
+        vector_paint(stroke.paint(), stroke.opacity().get() * group_alpha)
+            .map(|paint| (paint, stroke.width().get() * scale))
+    });
+    if fill.is_none() && stroke.is_none() {
+        return None;
+    }
+    Some(VectorPath {
+        segments,
+        fill,
+        even_odd,
+        stroke,
+    })
+}
+
+fn vector_paint(paint: &resvg::usvg::Paint, alpha: f32) -> Option<VectorPaint> {
+    use resvg::usvg::Paint;
+
+    let color = match paint {
+        Paint::Color(color) => *color,
+        Paint::LinearGradient(gradient) => gradient.stops().first()?.color(),
+        Paint::RadialGradient(gradient) => gradient.stops().first()?.color(),
+        Paint::Pattern(_) => return None,
+    };
+    Some(VectorPaint {
+        color: [
+            color.red as f32 / 255.0,
+            color.green as f32 / 255.0,
+            color.blue as f32 / 255.0,
+        ],
+        alpha: alpha.clamp(0.0, 1.0),
+    })
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
@@ -2748,6 +3450,105 @@ fn woff2_known_tag(index: usize) -> Option<u32> {
     Some(u32::from_be_bytes(*tag))
 }
 
+/// Keeps only the glyphs in `wanted` (plus whatever composite glyphs reference)
+/// in a TrueType font. Glyph IDs are unchanged, so the Identity CID mapping in
+/// the PDF still points at the right outlines. Unused glyphs become empty.
+/// Returns `None` for data that is not a parseable TrueType font.
+pub(crate) fn subset_truetype(data: &[u8], wanted: &HashSet<u16>) -> Option<Vec<u8>> {
+    let flavor = read_u32(data, 0)?;
+    let table_count = read_u16(data, 4)? as usize;
+    let mut tables: HashMap<u32, &[u8]> = HashMap::new();
+    for index in 0..table_count {
+        let record = 12 + index * 16;
+        let tag = read_u32(data, record)?;
+        let offset = read_u32(data, record + 8)? as usize;
+        let length = read_u32(data, record + 12)? as usize;
+        tables.insert(tag, data.get(offset..offset.checked_add(length)?)?);
+    }
+
+    let head = *tables.get(&tag::HEAD)?;
+    let maxp = *tables.get(&tag::MAXP)?;
+    let loca = *tables.get(&tag::LOCA)?;
+    let glyf = *tables.get(&tag::GLYF)?;
+    let short_loca = read_u16(head, 50)? == 0;
+    let glyph_count = read_u16(maxp, 4)? as usize;
+
+    let mut offsets = Vec::with_capacity(glyph_count + 1);
+    for index in 0..=glyph_count {
+        let offset = if short_loca {
+            read_u16(loca, index * 2)? as usize * 2
+        } else {
+            read_u32(loca, index * 4)? as usize
+        };
+        offsets.push(offset.min(glyf.len()));
+    }
+    let glyph_bytes = |gid: usize| -> &[u8] {
+        let start = offsets[gid];
+        let end = offsets[gid + 1].max(start);
+        &glyf[start..end]
+    };
+
+    // Keep composite components alive too.
+    let mut needed = HashSet::new();
+    let mut pending: Vec<u16> = wanted.iter().copied().collect();
+    pending.push(0);
+    while let Some(gid) = pending.pop() {
+        if (gid as usize) >= glyph_count || !needed.insert(gid) {
+            continue;
+        }
+        let glyph = glyph_bytes(gid as usize);
+        if glyph.len() < 10 || read_u16(glyph, 0)? & 0x8000 == 0 {
+            continue;
+        }
+        let mut position = 10;
+        loop {
+            let flags = read_u16(glyph, position)?;
+            pending.push(read_u16(glyph, position + 2)?);
+            position += 4 + if flags & 0x0001 != 0 { 4 } else { 2 };
+            position += if flags & 0x0008 != 0 {
+                2
+            } else if flags & 0x0040 != 0 {
+                4
+            } else if flags & 0x0080 != 0 {
+                8
+            } else {
+                0
+            };
+            if flags & 0x0020 == 0 {
+                break;
+            }
+        }
+    }
+
+    // Rebuild with long offsets so every glyph can be padded to four bytes.
+    let mut new_glyf = Vec::new();
+    let mut new_loca = Vec::with_capacity((glyph_count + 1) * 4);
+    for gid in 0..glyph_count {
+        push_u32(&mut new_loca, new_glyf.len() as u32);
+        if needed.contains(&(gid as u16)) {
+            new_glyf.extend_from_slice(glyph_bytes(gid));
+            let padding = (4 - new_glyf.len() % 4) % 4;
+            new_glyf.resize(new_glyf.len() + padding, 0);
+        }
+    }
+    push_u32(&mut new_loca, new_glyf.len() as u32);
+
+    let mut new_head = head.to_vec();
+    new_head[50..52].copy_from_slice(&1i16.to_be_bytes());
+
+    let mut output = Vec::new();
+    for (&tag_value, &table) in &tables {
+        match tag_value {
+            tag::HEAD | tag::LOCA | tag::GLYF => {}
+            _ => output.push((tag_value, table.to_vec())),
+        }
+    }
+    output.push((tag::HEAD, new_head));
+    output.push((tag::LOCA, new_loca));
+    output.push((tag::GLYF, new_glyf));
+    build_woff2_sfnt(flavor, output)
+}
+
 fn build_woff2_sfnt(flavor: u32, mut tables: Vec<(u32, Vec<u8>)>) -> Option<Vec<u8>> {
     tables.sort_by_key(|table| table.0);
     tables.dedup_by_key(|table| table.0);
@@ -3132,6 +3933,8 @@ fn resolve_generated_content(
     element: &ElementRef,
     counters: &HashMap<String, Vec<i32>>,
     styles: &[CounterStyle],
+    quotes: &[(String, String)],
+    quote_depth: &mut usize,
 ) -> Option<String> {
     let mut output = String::new();
     let mut rest = input.trim();
@@ -3175,10 +3978,17 @@ fn resolve_generated_content(
             }
             rest = after[end + 1..].trim_start();
         } else if rest.starts_with("open-quote") {
-            output.push('“');
+            if let Some((open, _)) = quotes.get(*quote_depth).or_else(|| quotes.last()) {
+                output.push_str(open);
+                *quote_depth += 1;
+            }
             rest = rest["open-quote".len()..].trim_start();
         } else if rest.starts_with("close-quote") {
-            output.push('”');
+            let next_depth = quote_depth.saturating_sub(1);
+            if let Some((_, close)) = quotes.get(next_depth).or_else(|| quotes.last()) {
+                output.push_str(close);
+                *quote_depth = next_depth;
+            }
             rest = rest["close-quote".len()..].trim_start();
         } else {
             output.push(quote);
@@ -3491,12 +4301,15 @@ fn walk(
     let mut after_counters = collector.counters.clone();
     apply_counter_style(&mut after_counters, &after_style);
     increment_counter(&mut collector.counters, &after_style);
+    let mut quote_depth = style.quote_depth;
     let before_content = before_style.content.as_deref().and_then(|content| {
         resolve_generated_content(
             content,
             &element,
             &before_counters,
             &collector.counter_styles,
+            &before_style.quotes,
+            &mut quote_depth,
         )
     });
     let after_content = after_style.content.as_deref().and_then(|content| {
@@ -3505,8 +4318,11 @@ fn walk(
             &element,
             &after_counters,
             &collector.counter_styles,
+            &after_style.quotes,
+            &mut quote_depth,
         )
     });
+    style.quote_depth = quote_depth;
 
     if let Some(content) = &before_content {
         collector.push_text(content, &before_style);
@@ -3594,6 +4410,25 @@ fn prepare_cell_style(
     cell_style
 }
 
+fn emit_table_caption(caption: &ElementRef<'_>, style: &Style, collector: &mut Collector) {
+    if style.display == Display::None {
+        return;
+    }
+    let text = caption.text().collect::<String>();
+    if text.trim().is_empty() {
+        return;
+    }
+
+    let saved_align = collector.align;
+    let saved_indent = collector.pending_indent;
+    collector.align = style.text_align;
+    collector.pending_indent = style.text_indent_pt();
+    collector.push_text(text.trim(), style);
+    collector.flush_line();
+    collector.align = saved_align;
+    collector.pending_indent = saved_indent;
+}
+
 fn column_offset(widths: &[f32], spacing: f32, column: usize) -> f32 {
     widths[..column].iter().copied().sum::<f32>() + spacing * column as f32
 }
@@ -3616,6 +4451,9 @@ fn emit_prepared_row(
     for cell in &row.cells {
         let x = column_offset(widths, spacing, cell.column);
         let cell_width = cell_span_width(widths, spacing, cell.column, cell.colspan);
+        if cell.lines.is_empty() && cell.style.empty_cells == EmptyCells::Hide {
+            continue;
+        }
         let padding_left = cell.style.padding_left_pt();
         let padding_right = cell.style.padding_right_pt();
         let padding_top = cell.style.padding_top_pt();
@@ -3630,9 +4468,12 @@ fn emit_prepared_row(
             VerticalAlign::Top => 0.0,
             VerticalAlign::Middle => free * 0.5,
             VerticalAlign::Bottom => free,
-            VerticalAlign::Baseline => 0.0,
+            _ => 0.0,
         };
 
+        // Cells are placed inside the table's container, whose content box is the
+        // offset plus its own inset.
+        let base = collector.offset_x + collector.block.inset_left;
         let box_line = Line {
             items: Vec::new(),
             width: cell_width,
@@ -3640,7 +4481,7 @@ fn emit_prepared_row(
             space_before: 0.0,
             space_after: 0.0,
             top,
-            left: x,
+            left: base + x,
             align: TextAlign::Left,
             background: cell.style.background,
             background_alpha: cell.style.background_alpha,
@@ -3660,6 +4501,7 @@ fn emit_prepared_row(
             background_position_y_is_length: cell.style.background_position_y_is_length,
             background_width: Some(cell_width),
             border: cell.style.border,
+            box_shadow: cell.style.box_shadow.clone(),
             outline: cell.style.outline,
             padding_top,
             padding_right,
@@ -3669,16 +4511,64 @@ fn emit_prepared_row(
             border_radius: cell.style.border_radius,
             links: Vec::new(),
             struct_role: StructureRole::Paragraph,
+            text_inset: 0.0,
+            align_width: None,
+            visible: !collector.block.hidden,
+            effects: Vec::new(),
         };
         collector.push_line(box_line);
 
         for line in &cell.lines {
             let mut line = line.clone();
             line.top += top + padding_top + content_offset;
-            line.left += x + padding_left;
+            line.left += base + x + padding_left;
             collector.push_line(line);
         }
     }
+}
+
+/// Width of a `<col>` or `<colgroup>` from CSS or its `width` attribute, if any.
+fn column_element_width(element: &ElementRef, style: &Style, rules: &[Rule]) -> Option<f32> {
+    let element_style = style_for(element, style, rules);
+    element_style.width_pt().or_else(|| {
+        element
+            .attr("width")
+            .and_then(|value| parse_dimension(value, element_style.px_scale))
+    })
+}
+
+/// One entry per table column from `<col>` and `<colgroup>`. A `span` repeats the
+/// width for each column it covers. `None` means the column has no `<col>` width.
+fn column_specifications(table: &ElementRef, style: &Style, rules: &[Rule]) -> Vec<Option<f32>> {
+    let mut specs = Vec::new();
+    for child in table.children().filter_map(ElementRef::wrap) {
+        match child.value().name() {
+            "col" => {
+                let span = parse_positive_attr(child.attr("span")).unwrap_or(1);
+                let width = column_element_width(&child, style, rules);
+                specs.extend(std::iter::repeat_n(width, span));
+            }
+            "colgroup" => {
+                let columns = child
+                    .children()
+                    .filter_map(ElementRef::wrap)
+                    .filter(|column| column.value().name() == "col")
+                    .collect::<Vec<_>>();
+                if columns.is_empty() {
+                    let span = parse_positive_attr(child.attr("span")).unwrap_or(1);
+                    let width = column_element_width(&child, style, rules);
+                    specs.extend(std::iter::repeat_n(width, span));
+                }
+                for column in columns {
+                    let span = parse_positive_attr(column.attr("span")).unwrap_or(1);
+                    let width = column_element_width(&column, style, rules);
+                    specs.extend(std::iter::repeat_n(width, span));
+                }
+            }
+            _ => {}
+        }
+    }
+    specs
 }
 
 fn layout_table<'a>(
@@ -3702,7 +4592,24 @@ fn layout_table<'a>(
                     })
         })
         .collect::<Vec<_>>();
+    let caption = table
+        .children()
+        .filter_map(ElementRef::wrap)
+        .find(|element| element.value().name() == "caption");
+    let caption_style = caption
+        .as_ref()
+        .map(|element| style_for(element, style, rules));
+    if let (Some(caption), Some(caption_style)) = (&caption, &caption_style)
+        && caption_style.caption_side == CaptionSide::Top
+    {
+        emit_table_caption(caption, caption_style, collector);
+    }
     if rows.is_empty() {
+        if let (Some(caption), Some(caption_style)) = (&caption, &caption_style)
+            && caption_style.caption_side == CaptionSide::Bottom
+        {
+            emit_table_caption(caption, caption_style, collector);
+        }
         return;
     }
 
@@ -3821,15 +4728,64 @@ fn layout_table<'a>(
         }
     }
 
+    let column_specs = column_specifications(table, style, rules);
+    for (column, spec) in column_specs.iter().enumerate().take(column_count) {
+        if let Some(width) = spec {
+            desired[column] = desired[column].max(*width);
+        }
+    }
+
     let available = (table_width - spacing * column_count.saturating_sub(1) as f32).max(1.0);
-    let desired_total: f32 = desired.iter().sum();
-    let column_widths = if desired_total <= 0.0 {
-        vec![available / column_count as f32; column_count]
-    } else {
-        desired
+    let column_widths = if style.table_layout == TableLayout::Fixed {
+        let mut widths = vec![0.0f32; column_count];
+        for (column, cell) in grid.first().into_iter().flatten().flatten().enumerate() {
+            let cell_style = prepare_cell_style(
+                cell,
+                style,
+                rules,
+                table_background,
+                table_border,
+                table_padding,
+            );
+            let width = cell_style.width_pt().or_else(|| {
+                cell.element
+                    .attr("width")
+                    .and_then(parse_length)
+                    .map(|length| length.resolve_with(cell_style.font_size, cell_style.px_scale))
+            });
+            if let Some(width) = width {
+                widths[column] = width.max(1.0);
+            }
+        }
+        // In fixed layout a column's `<col>` width wins over the first row's cells.
+        for (column, spec) in column_specs.iter().enumerate().take(column_count) {
+            if let Some(width) = spec {
+                widths[column] = width.max(1.0);
+            }
+        }
+        let specified_total: f32 = widths.iter().sum();
+        let remaining = (available - specified_total).max(0.0);
+        let unspecified = widths.iter().filter(|width| **width == 0.0).count().max(1);
+        widths
             .iter()
-            .map(|width| (width / desired_total * available).max(1.0))
+            .map(|width| {
+                if *width > 0.0 {
+                    *width
+                } else {
+                    (remaining / unspecified as f32).max(1.0)
+                }
+            })
             .collect::<Vec<_>>()
+    } else {
+        let desired_total: f32 = desired.iter().sum();
+        if desired_total <= 0.0 {
+            vec![available / column_count as f32; column_count]
+        } else {
+            desired
+                .iter()
+                .map(|width| (width / desired_total * available).max(1.0))
+                .collect::<Vec<_>>()
+        }
     };
     let table_space = style.margin_top_pt();
     let header_ptrs = rows
@@ -3989,6 +4945,11 @@ fn layout_table<'a>(
         previous_row_after = row_style.page_break_after;
     }
     collector.break_stack.pop();
+    if let (Some(caption), Some(caption_style)) = (&caption, &caption_style)
+        && caption_style.caption_side == CaptionSide::Bottom
+    {
+        emit_table_caption(caption, caption_style, collector);
+    }
 }
 
 fn layout_float<'a>(
@@ -4047,6 +5008,7 @@ fn layout_overlay<'a>(
         background_position_x_is_length: style.background_position_x_is_length,
         background_position_y_is_length: style.background_position_y_is_length,
         border: style.border,
+        box_shadow: style.box_shadow.clone(),
         outline: style.outline,
         padding_top: style.padding_top_pt(),
         padding_right: style.padding_right_pt(),
@@ -4060,6 +5022,7 @@ fn layout_overlay<'a>(
         bottom_collapsible: false,
         opacity: style.opacity,
         border_radius: style.border_radius,
+        ..BlockStyle::default()
     };
 
     collector.suppress_breaks += 1;
@@ -4201,6 +5164,7 @@ fn layout_overlay<'a>(
             background_position_y_is_length: style.background_position_y_is_length,
             background_width: Some(box_width),
             border: style.border,
+            box_shadow: style.box_shadow.clone(),
             outline: style.outline,
             padding_top,
             padding_right,
@@ -4210,6 +5174,10 @@ fn layout_overlay<'a>(
             border_radius: style.border_radius,
             links: Vec::new(),
             struct_role: StructureRole::Paragraph,
+            text_inset: 0.0,
+            align_width: None,
+            visible: !style.visibility_hidden,
+            effects: Vec::new(),
         },
     });
 
@@ -4217,6 +5185,7 @@ fn layout_overlay<'a>(
     for mut line in lines {
         line.top += y + padding_top;
         line.left += x + padding_left;
+        line.visible &= !style.visibility_hidden;
         overlays.push(Overlay {
             z: style.z_index,
             line,
@@ -4253,14 +5222,14 @@ fn parse_positive_attr(value: Option<&str>) -> Option<usize> {
     value?.parse::<usize>().ok().filter(|value| *value > 0)
 }
 
+/// Parses an HTML size attribute (`width`, `height`). Unitless values are pixels,
+/// as in HTML, so they scale like `px`.
 fn parse_dimension(value: &str, px_scale: f32) -> Option<f32> {
     let text = value.trim().to_ascii_lowercase();
-    let (number, scale) = if let Some(number) = text.strip_suffix("px") {
-        (number, px_scale)
-    } else if let Some(number) = text.strip_suffix("pt") {
+    let (number, scale) = if let Some(number) = text.strip_suffix("pt") {
         (number, 1.0)
     } else {
-        (text.as_str(), 1.0)
+        (text.strip_suffix("px").unwrap_or(text.as_str()), px_scale)
     };
 
     number.trim().parse::<f32>().ok().map(|value| value * scale)

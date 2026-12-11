@@ -32,6 +32,11 @@ fn help() {
     println!("  --keywords TEXT  Override PDF keywords metadata");
     println!("  --no-javascript  Omit document and inline JavaScript");
     println!("  --encoding NAME  Input encoding: UTF-8, ASCII, Windows-1252 (default: UTF-8)");
+    println!("  --media-type NAME  CSS media type for @media rules (default: print)");
+    println!("  --font-dir DIR  Load every .ttf/.otf/.woff/.woff2 file in DIR as a font");
+    println!("  --font-height-ratio N  Line height as a multiple of font size (default: 1.2)");
+    println!("  --debug-layout  Draw red boxes around each laid-out line");
+    println!("  --no-font-subsetting  Embed full fonts instead of only the used glyphs");
     println!("  --help         Show this help");
 }
 
@@ -177,6 +182,35 @@ fn parse_args() -> io::Result<(Options, String, String)> {
                 options = options.keywords(&value);
             }
             "--no-javascript" => options = options.no_javascript(),
+            "--media-type" => {
+                let value = args.next().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "--media-type needs a value")
+                })?;
+                options = options.media_type(&value);
+            }
+            "--font-dir" => {
+                let value = args.next().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "--font-dir needs a value")
+                })?;
+                options = options.font_dir(&value);
+            }
+            "--font-height-ratio" => {
+                let value = args.next().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--font-height-ratio needs a value",
+                    )
+                })?;
+                let ratio: f32 = value.parse().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--font-height-ratio must be a number",
+                    )
+                })?;
+                options = options.font_height_ratio(ratio);
+            }
+            "--debug-layout" => options = options.debug_layout(),
+            "--no-font-subsetting" => options = options.no_font_subsetting(),
             "--encoding" => {
                 let value = args.next().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "--encoding needs a value")

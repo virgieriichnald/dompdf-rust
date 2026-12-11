@@ -161,6 +161,11 @@ pub struct Options {
     pub keywords: Option<String>,
     pub no_javascript: bool,
     pub encoding: String,
+    pub media_type: String,
+    pub font_dir: Option<String>,
+    pub font_height_ratio: f32,
+    pub debug_layout: bool,
+    pub font_subsetting: bool,
 }
 
 impl Default for Options {
@@ -186,6 +191,11 @@ impl Default for Options {
             keywords: None,
             no_javascript: false,
             encoding: "UTF-8".to_string(),
+            media_type: "print".to_string(),
+            font_dir: None,
+            font_height_ratio: 1.2,
+            debug_layout: false,
+            font_subsetting: true,
         }
     }
 }
@@ -312,6 +322,44 @@ impl Options {
         if !encoding.trim().is_empty() {
             self.encoding = encoding.trim().to_string();
         }
+        self
+    }
+
+    /// Media type used for `@media` rules and `@import` conditions. The default is
+    /// `print`; dompdf defaults to `screen` instead.
+    pub fn media_type(mut self, media_type: &str) -> Self {
+        if !media_type.trim().is_empty() {
+            self.media_type = media_type.trim().to_ascii_lowercase();
+        }
+        self
+    }
+
+    /// Directory of TrueType/OpenType/WOFF fonts registered by their family name.
+    pub fn font_dir(mut self, dir: &str) -> Self {
+        if !dir.trim().is_empty() {
+            self.font_dir = Some(dir.trim().to_string());
+        }
+        self
+    }
+
+    /// Multiplier for the normal line height. dompdf defaults to 1.1; this crate
+    /// keeps 1.2 unless set.
+    pub fn font_height_ratio(mut self, ratio: f32) -> Self {
+        if ratio.is_finite() && ratio > 0.0 {
+            self.font_height_ratio = ratio;
+        }
+        self
+    }
+
+    /// Outlines lines and their boxes in red over the rendered content.
+    pub fn debug_layout(mut self) -> Self {
+        self.debug_layout = true;
+        self
+    }
+
+    /// Embeds only the glyphs that are used (the default). Use this to embed whole fonts.
+    pub fn no_font_subsetting(mut self) -> Self {
+        self.font_subsetting = false;
         self
     }
 }

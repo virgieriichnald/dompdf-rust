@@ -842,6 +842,50 @@ impl Style {
         )
     }
 
+    /// `width`/`height` of a replaced element (`img`) before `min-*`/`max-*`: `None` is `auto`.
+    pub fn specified_size_pt(&self) -> (Option<f32>, Option<f32>) {
+        let border_box = self.box_sizing == BoxSizing::BorderBox;
+        let width_extra = if border_box { self.horizontal_box_extra() } else { 0.0 };
+        let height_extra = if border_box { self.vertical_box_extra() } else { 0.0 };
+        (
+            self.resolve_dimension(self.width, None, None, self.containing_width, width_extra),
+            self.resolve_dimension(self.height, None, None, self.containing_height, height_extra),
+        )
+    }
+
+    /// `min-*`/`max-*` only limit a replaced element; a side left `auto` scales with the
+    /// other, so `max-width` with `max-height` never stretches a photo.
+    pub fn constrain_replaced(&self, mut width: f32, mut height: f32, auto: (bool, bool)) -> (f32, f32) {
+        let resolve = |length: Option<Length>, basis: f32| {
+            length
+                .map(|length| length.resolve_with_size(self.font_size, basis, self.px_scale))
+                .filter(|&value| value > 0.0)
+        };
+        let limits = [
+            (resolve(self.max_width, self.containing_width), resolve(self.min_width, self.containing_width)),
+            (resolve(self.max_height, self.containing_height), resolve(self.min_height, self.containing_height)),
+        ];
+        // The side that was given is limited first; the `auto` side then follows it.
+        let order = if auto.0 && !auto.1 { [1, 0] } else { [0, 1] };
+        for axis in order {
+            let (max, min) = limits[axis];
+            let size = if axis == 0 { width } else { height };
+            let limited = size.min(max.unwrap_or(f32::MAX)).max(min.unwrap_or(0.0));
+            if limited == size || size <= 0.0 {
+                continue;
+            }
+            let ratio = limited / size;
+            if axis == 0 {
+                width = limited;
+                if auto.1 { height *= ratio; }
+            } else {
+                height = limited;
+                if auto.0 { width *= ratio; }
+            }
+        }
+        (width, height)
+    }
+
     fn resolve_dimension(
         &self,
         primary: Option<Length>,

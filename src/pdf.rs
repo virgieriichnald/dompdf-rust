@@ -1152,7 +1152,9 @@ fn write_link(
     annotation
         .subtype(AnnotationType::Link)
         .rect(Rect::new(x, bottom, x + link.width, top))
-        .page(page_id);
+        .page(page_id)
+        // Viewers outline a link annotation with a black box unless the border is zero.
+        .border(0.0, 0.0, 0.0, None);
     {
         let mut action = annotation.action();
         if let Some((target_page_id, target_top)) = target {

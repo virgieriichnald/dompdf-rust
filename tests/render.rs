@@ -3096,3 +3096,39 @@ fn class_prefilter_keeps_matching_selectors() {
     assert_eq!(raw.matches("1 0 0 rg").count(), 1);
     assert_eq!(raw.matches("0 0 1 rg").count(), 1);
 }
+
+#[test]
+fn max_width_and_max_height_keep_the_image_ratio() {
+    // A 2x4 image limited to 100x100px must stay 1:2, i.e. 37.5x75pt, never stretched.
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAAECAIAAAArjXluAAAAEElEQVR4nGP4z8AARAzYKAB3pAf53le34gAAAABJRU5ErkJggg==";
+    let pdf = html2pdf_rs::render_html(&format!(
+        "<img src=\"data:image/png;base64,{png}\" style=\"max-width:100px;max-height:100px;height:400px\">\
+         <img src=\"data:image/png;base64,{png}\" style=\"max-width:100px\">"
+    ));
+    let raw = raw_pdf(&pdf);
+
+    // First: explicit height capped to 100px, auto width follows. Second: 2px wide, not widened to 100px.
+    assert!(raw.contains("37.5 0 0 75 "), "{raw}");
+    assert!(raw.contains("1.5 0 0 3 "));
+}
+
+#[test]
+fn links_have_no_visible_border() {
+    let raw = raw_pdf(&html2pdf_rs::render_html("<a href=\"https://example.com\">x</a>"));
+
+    assert!(raw.contains("/Border [0 0 0]"), "{raw}");
+}
+
+#[test]
+fn clip_boxes_move_with_table_cell_content() {
+    let pdf = html2pdf_rs::render_html(
+        "<p>a</p><p>b</p><table><tr><td><div style=\"overflow:hidden;height:20px\">dalam</div></td></tr></table>",
+    );
+    let raw = raw_pdf(&pdf);
+    let number = |line: &str| line.split_whitespace().map(|n| n.parse::<f32>().unwrap_or(0.0)).collect::<Vec<_>>();
+    let clip = raw.lines().zip(raw.lines().skip(1)).find(|(_, next)| next.trim() == "W").map(|(rect, _)| number(rect)).expect("clip");
+    let baseline = raw.lines().take_while(|line| !line.contains("(dalam)")).filter(|line| line.ends_with(" Tm") || line.ends_with(" Td")).last().map(number).expect("text position");
+    let y = baseline[baseline.len() - 2];
+
+    assert!(y > clip[1] && y < clip[1] + clip[3], "text at {y} outside clip {clip:?}\n{raw}");
+}

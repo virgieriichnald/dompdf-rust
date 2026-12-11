@@ -742,6 +742,27 @@ pub enum Effect {
     },
 }
 
+impl Line {
+    /// Moves a laid-out line, with its clip rectangles and transform origins: left behind,
+    /// they cut away everything inside an `overflow: hidden` box in a table cell.
+    fn translate(&mut self, dx: f32, dy: f32) {
+        self.left += dx;
+        self.top += dy;
+        for effect in &mut self.effects {
+            match effect {
+                Effect::Transform { origin, .. } => {
+                    origin[0] += dx;
+                    origin[1] += dy;
+                }
+                Effect::Clip { left, top, .. } => {
+                    *left += dx;
+                    *top += dy;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Line {
     pub items: Vec<InlineItem>,
@@ -1810,9 +1831,11 @@ impl Collector {
     fn emit_line(&mut self, mut line: Line) {
         self.flush_pending_after();
         let needed = line.space_before + line.height + line.space_after;
+        // `orphans` cannot keep an image on this page: it cannot be split, so it would be cut off.
+        let has_image = line.items.iter().any(|item| matches!(item, InlineItem::Image(_)));
         if self.cursor + needed > self.page_height
             && !self.page_is_empty()
-            && self.page_break_allowed()
+            && (has_image || self.page_break_allowed())
         {
             self.break_for_overflow();
             line.space_before = 0.0;
@@ -2666,7 +2689,17 @@ impl Collector {
             },
         };
 
-        self.push_image_item(index, attr_width, attr_height, style);
+        let asset = &self.images[index];
+        let natural = (asset.width as f32 * self.px_scale, asset.height as f32 * self.px_scale);
+        let (width, height) = match (attr_width, attr_height) {
+            (Some(width), Some(height)) => (width, height),
+            (Some(width), None) => (width, width * natural.1 / natural.0),
+            (None, Some(height)) => (height * natural.0 / natural.1, height),
+            (None, None) => natural,
+        };
+        let (width, height) =
+            style.constrain_replaced(width, height, (attr_width.is_none(), attr_height.is_none()));
+        self.push_image_item(index, Some(width), Some(height), style);
     }
 
     fn broken_image_index(&mut self) -> Option<usize> {
@@ -4470,12 +4503,13 @@ fn walk_element(
     if tag == "img" {
         let src = element.attr("src").unwrap_or_default();
         let alt = element.attr("alt").unwrap_or_default();
-        let width = style.width_pt().or_else(|| {
+        let (css_width, css_height) = style.specified_size_pt();
+        let width = css_width.or_else(|| {
             element
                 .attr("width")
                 .and_then(|value| parse_dimension(value, collector.px_scale))
         });
-        let height = style.height_pt().or_else(|| {
+        let height = css_height.or_else(|| {
             element
                 .attr("height")
                 .and_then(|value| parse_dimension(value, collector.px_scale))
@@ -4875,8 +4909,10 @@ fn emit_prepared_row(
 
         for line in &cell.lines {
             let mut line = line.clone();
-            line.top += top + padding_top + cell.collapsed_top + content_offset;
-            line.left += base + x + padding_left + cell.collapsed_left;
+            line.translate(
+                base + x + padding_left + cell.collapsed_left,
+                top + padding_top + cell.collapsed_top + content_offset,
+            );
             collector.push_line(line);
         }
     }
@@ -5687,8 +5723,7 @@ fn layout_overlay<'a>(
 
     let overlays = &mut collector.pages[page_index].overlays;
     for mut line in lines {
-        line.top += y + padding_top;
-        line.left += x + padding_left;
+        line.translate(x + padding_left, y + padding_top);
         line.visible &= !style.visibility_hidden;
         overlays.push(Overlay {
             z: style.z_index,

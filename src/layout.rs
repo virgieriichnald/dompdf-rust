@@ -12,7 +12,7 @@ use crate::css::{
     BorderEdge, BorderSpec, BorderStyle, BoxShadow, BreakInside, CaptionSide, Clear, CounterStyle,
     CounterSystem, Display, EmptyCells, Float, FontFace, Length, ListStyle, MediaContext,
     OutlineSpec, PageBreak, PageRules, Position, PseudoElement, Rule, Style, TableLayout,
-    TextAlign, TextTransform, TransformOp, VerticalAlign, WhiteSpace, WordBreak,
+    TextAlign, TextTransform, TransformOp, Unit, VerticalAlign, WhiteSpace, WordBreak,
     parse_counter_styles,
     parse_font_faces, parse_length, parse_page_rules, parse_styles, pseudo_style_for, px_scale,
     style_for,
@@ -785,6 +785,9 @@ pub struct Line {
     /// take up space.
     pub visible: bool,
     pub effects: Vec<Effect>,
+    /// How far the border/background box reaches above and below the line box: the
+    /// block's padding on its first and last line. Text placement ignores it.
+    pub box_extend: [f32; 2],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -840,6 +843,8 @@ pub struct ImageAsset {
     /// Vector drawing for SVG sources. Inline SVG is drawn from this so it stays
     /// sharp; `pixels` is the raster fallback used for backgrounds and lists.
     pub vector: Option<VectorImage>,
+    /// The source file of a baseline RGB JPEG, embedded as-is with DCTDecode like dompdf does.
+    pub jpeg: Option<Vec<u8>>,
 }
 
 /// A parsed SVG drawing in CSS pixels, with transforms already applied.
@@ -937,6 +942,7 @@ pub struct Document {
     pub px_scale: f32,
     pub debug_layout: bool,
     pub font_subsetting: bool,
+    pub tagged: bool,
 }
 
 impl Document {
@@ -949,6 +955,8 @@ impl Document {
     }
 
     pub fn from_html_with_options(html: &str, base: &Path, options: &Options) -> Self {
+        // `Path::new("a.html").parent()` is "", which canonicalize rejects: the chroot then refused every local file.
+        let base = if base.as_os_str().is_empty() { Path::new(".") } else { base };
         let document_folder = base.to_path_buf();
         let parsed = Html::parse_document(html);
         let base = resolve_base(&parsed, base);
@@ -1076,6 +1084,7 @@ impl Document {
             px_scale: base_style.px_scale,
             debug_layout: options.debug_layout,
             font_subsetting: options.font_subsetting,
+            tagged: options.tagged || options.pdf_ua,
         }
     }
 }
@@ -1488,6 +1497,12 @@ struct Collector {
     /// `position: fixed` overlays with the index of the page they were laid out on.
     /// They are copied to every later page when the document is finished.
     fixed_overlays: Vec<(usize, Vec<Overlay>)>,
+    /// Set while wrap_line flushes, so the flushed line may be justified.
+    wrapping: bool,
+    /// The last text ended in whitespace, so the next inline item is preceded by a space.
+    pending_space: bool,
+    /// The word being pushed follows the previous one with no whitespace between them.
+    glue_next: bool,
     anchors: Vec<Anchor>,
     bookmarks: Vec<Bookmark>,
     current: Vec<InlineItem>,
@@ -1553,6 +1568,9 @@ impl Collector {
                 geometry,
             }],
             fixed_overlays: Vec::new(),
+            wrapping: false,
+            pending_space: false,
+            glue_next: false,
             font_height_ratio: 1.1,
             depth: 0,
             anchors: Vec::new(),
@@ -1823,6 +1841,14 @@ impl Collector {
         top
     }
 
+    /// Ends a line because the next item does not fit. Only such lines are justified:
+    /// the last line of a paragraph, or one ended by a newline, keeps the start alignment.
+    fn wrap_line(&mut self) {
+        self.wrapping = true;
+        self.flush_line();
+        self.wrapping = false;
+    }
+
     fn flush_line(&mut self) {
         if self.current.is_empty() {
             return;
@@ -1836,7 +1862,11 @@ impl Collector {
             space_after: 0.0,
             top: 0.0,
             left: 0.0,
-            align: self.align,
+            align: if self.align == TextAlign::Justify && !self.wrapping {
+                if self.block.rtl { TextAlign::Right } else { TextAlign::Left }
+            } else {
+                self.align
+            },
             background: None,
             background_alpha: 1.0,
             background_image: None,
@@ -1865,6 +1895,7 @@ impl Collector {
             align_width: Some(self.block.content_width.unwrap_or(self.max_width)),
             visible: !self.block.hidden,
             effects: Vec::new(),
+            box_extend: [0.0; 2],
         };
 
         self.width = 0.0;
@@ -1897,7 +1928,8 @@ impl Collector {
         self.break_stack
             .push(BlockBreakState::from_style(style, break_before));
         self.style_stack.push(self.block.clone());
-        self.block.cursor_start = self.cursor;
+        // Where the content starts: past the pending margin, border and padding. height/min-height measure from here.
+        self.block.cursor_start = self.cursor + self.pending_before;
         self.block.content_width = style.width_pt();
         self.block.start = (
             self.pages.len().saturating_sub(1),
@@ -2019,14 +2051,17 @@ impl Collector {
 
     fn end_block(&mut self, style: &Style) {
         self.flush_line();
+        let mut min_extra = 0.0;
         if let Some(target) = style.height_pt() {
             let used = (self.cursor - self.block.cursor_start).max(0.0);
             if target > used {
-                let extra = target - used;
-                if let Some(last) = self.pages.last_mut().and_then(|page| page.lines.last_mut()) {
-                    last.space_after = last.space_after.max(extra);
-                }
-                self.cursor += extra;
+                min_extra = target - used;
+                self.cursor += min_extra;
+            }
+        }
+        if !self.extend_block_box(min_extra) && min_extra > 0.0 {
+            if let Some(last) = self.pages.last_mut().and_then(|page| page.lines.last_mut()) {
+                last.space_after = last.space_after.max(min_extra);
             }
         }
         let [_, _, border_bottom, _] = border_widths(style);
@@ -2068,6 +2103,35 @@ impl Collector {
 
     /// A block border is one box, so only the block's first line draws its top edge and
     /// only its last line draws its bottom edge. Lines in between keep the side borders.
+    /// Grows the border/background box of this block's first line up by its top padding and
+    /// of its last line down by its bottom padding plus `extra_bottom` (min-height), so the
+    /// box encloses the padding the cursor already left room for. Returns false when the
+    /// block draws no box, or none of its lines carry it.
+    fn extend_block_box(&mut self, extra_bottom: f32) -> bool {
+        let block = &self.block;
+        if block.border.is_none() && block.background.is_none() && block.background_image.is_none() {
+            return false;
+        }
+        let (border, background, top, bottom) = (block.border, block.background, block.padding_top, block.padding_bottom);
+        let (start_page, start_line) = block.start;
+        let mut owned = Vec::new();
+        for (page_index, page) in self.pages.iter().enumerate().skip(start_page) {
+            let skip = if page_index == start_page { start_line } else { 0 };
+            for (line_index, line) in page.lines.iter().enumerate().skip(skip) {
+                // Lines of nested blocks carry their own box, not this one.
+                if line.border == border && line.background == background && line.padding_top == top && line.padding_bottom == bottom {
+                    owned.push((page_index, line_index));
+                }
+            }
+        }
+        let (Some(&(first_page, first_line)), Some(&(last_page, last_line))) = (owned.first(), owned.last()) else {
+            return false;
+        };
+        self.pages[first_page].lines[first_line].box_extend[0] = top;
+        self.pages[last_page].lines[last_line].box_extend[1] = bottom + extra_bottom;
+        true
+    }
+
     fn trim_block_border_edges(&mut self, style: &Style) {
         let Some(border) = style.border else {
             return;
@@ -2299,10 +2363,21 @@ impl Collector {
         let wrap = style.white_space != WhiteSpace::Nowrap;
 
         let line_height = self.text_line_height(style);
+        // A space separates two words only where the source has whitespace: `<b>Rabu</b>,` has none.
+        let pending = std::mem::take(&mut self.pending_space);
+        let mut space = pending || text.starts_with(char::is_whitespace);
+        if text.is_empty() {
+            self.pending_space = pending;
+        } else {
+            self.pending_space = text.ends_with(char::is_whitespace);
+        }
         for word in text.split_whitespace() {
             self.prepare_line(line_height);
+            let glued = !std::mem::replace(&mut space, true);
             if word.contains(SOFT_HYPHEN) {
+                self.glue_next = glued;
                 self.push_soft_hyphen_word(word, style, line_height, wrap, space_width);
+                self.glue_next = false;
                 self.height = self.height.max(self.text_line_height(style));
                 continue;
             }
@@ -2319,21 +2394,23 @@ impl Collector {
                     .map(|(piece, piece_style)| self.text_width(piece, piece_style))
                     .sum()
             };
-            let extra = if self.current.is_empty() {
+            let extra = if self.current.is_empty() || glued {
                 0.0
             } else {
                 space_width
             };
 
+            // shortcut: a glued word that overflows stays on the line; a browser would move the whole glued run.
             if wrap
                 && !self.current.is_empty()
+                && !glued
                 && self.width + extra + word_width > self.line_max_width
             {
-                self.flush_line();
+                self.wrap_line();
                 self.prepare_line(line_height);
             }
 
-            if !self.current.is_empty() {
+            if !self.current.is_empty() && !glued {
                 self.push_run(" ", style, space_width);
             }
 
@@ -2367,7 +2444,7 @@ impl Collector {
         space_width: f32,
     ) {
         let mut rest = word.to_string();
-        let mut needs_space = !self.current.is_empty();
+        let mut needs_space = !self.current.is_empty() && !self.glue_next;
         loop {
             let visible = rest.replace(SOFT_HYPHEN, "");
             let space = if needs_space { space_width } else { 0.0 };
@@ -2394,7 +2471,7 @@ impl Collector {
             if best.is_none() {
                 if !self.current.is_empty() {
                     // No break fits after the existing text: start a new line and retry.
-                    self.flush_line();
+                    self.wrap_line();
                     self.prepare_line(line_height);
                     needs_space = false;
                     continue;
@@ -2413,7 +2490,7 @@ impl Collector {
                     }
                     let width = self.text_width(&candidate, style);
                     self.push_run(&candidate, style, width);
-                    self.flush_line();
+                    self.wrap_line();
                     self.prepare_line(line_height);
                     rest = rest[after..].to_string();
                     needs_space = false;
@@ -2439,7 +2516,7 @@ impl Collector {
                 chunk.pop();
                 let width = self.text_width(&chunk, style);
                 self.push_run(&chunk, style, width);
-                self.flush_line();
+                self.wrap_line();
                 self.prepare_line(line_height);
                 chunk.clear();
                 chunk.push(ch);
@@ -2471,7 +2548,7 @@ impl Collector {
                 let width = self.text_width(word, style);
                 self.prepare_line(line_height);
                 if !self.current.is_empty() && self.width + width > self.line_max_width {
-                    self.flush_line();
+                    self.wrap_line();
                     self.prepare_line(line_height);
                 }
                 self.push_run(word, style, width);
@@ -2551,13 +2628,12 @@ impl Collector {
                 {
                     return None;
                 }
-                if src.to_ascii_lowercase().ends_with(".svg") {
+                // Sniff the bytes, not the name: `data:image/svg+xml;base64,` and `x.svg?v=2` are SVG too.
+                load_image_bytes(&bytes).or_else(|| {
                     String::from_utf8(bytes)
                         .ok()
                         .and_then(|text| render_svg(&text))
-                } else {
-                    load_image_bytes(&bytes)
-                }
+                })
             })
             .map(|asset| {
                 self.images.push(asset);
@@ -2625,10 +2701,14 @@ impl Collector {
         let line_height = height.max(self.text_line_height(style));
         self.prepare_line(line_height);
         if !self.current.is_empty() && self.width + width > self.line_max_width {
-            self.flush_line();
+            self.wrap_line();
             self.prepare_line(line_height);
         }
 
+        if std::mem::take(&mut self.pending_space) && !self.current.is_empty() {
+            let space = self.space_width(style);
+            self.push_run(" ", style, space);
+        }
         self.current.push(InlineItem::Image(ImageItem {
             image: index,
             width,
@@ -2647,8 +2727,12 @@ impl Collector {
         let line_height = height.max(self.text_line_height(style));
         self.prepare_line(line_height);
         if !self.current.is_empty() && self.width + width > self.line_max_width {
-            self.flush_line();
+            self.wrap_line();
             self.prepare_line(line_height);
+        }
+        if std::mem::take(&mut self.pending_space) && !self.current.is_empty() {
+            let space = self.space_width(style);
+            self.push_run(" ", style, space);
         }
         self.current.push(InlineItem::Form(FormItem {
             control,
@@ -2778,7 +2862,12 @@ impl Collector {
 }
 
 fn load_image_bytes(bytes: &[u8]) -> Option<ImageAsset> {
-    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let decoded = image::load_from_memory(bytes).ok()?;
+    // Decoding a photo and re-deflating its pixels makes it about 10x larger than the JPEG it came from.
+    let jpeg = (image::guess_format(bytes).ok() == Some(image::ImageFormat::Jpeg)
+        && decoded.color() == image::ColorType::Rgb8)
+        .then(|| bytes.to_vec());
+    let image = decoded.to_rgba8();
     let (width, height) = image.dimensions();
     let rgba = image.into_raw();
     let mut pixels = Vec::with_capacity(width as usize * height as usize * 3);
@@ -2797,6 +2886,7 @@ fn load_image_bytes(bytes: &[u8]) -> Option<ImageAsset> {
         pixels,
         alpha: has_alpha.then_some(alpha),
         vector: None,
+        jpeg,
     })
 }
 
@@ -3684,10 +3774,17 @@ pub(crate) fn subset_truetype(data: &[u8], wanted: &HashSet<u16>) -> Option<Vec<
     new_head[50..52].copy_from_slice(&1i16.to_be_bytes());
 
     let mut output = Vec::new();
+    // Shaping tables (GPOS, GSUB, kern, ...) are unused once text is laid out, and dominate the size.
+    let kept = [*b"cmap", *b"cvt ", *b"fpgm", *b"hhea", *b"hmtx", *b"maxp", *b"name", *b"OS/2", *b"post", *b"prep"]
+        .map(u32::from_be_bytes);
     for (&tag_value, &table) in &tables {
-        match tag_value {
-            tag::HEAD | tag::LOCA | tag::GLYF => {}
-            _ => output.push((tag_value, table.to_vec())),
+        if tag_value == u32::from_be_bytes(*b"post") && table.len() >= 32 {
+            // Format 3: same metrics header, no per-glyph names.
+            let mut post = table[..32].to_vec();
+            post[..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+            output.push((tag_value, post));
+        } else if kept.contains(&tag_value) {
+            output.push((tag_value, table.to_vec()));
         }
     }
     output.push((tag::HEAD, new_head));
@@ -4414,6 +4511,9 @@ fn walk_element(
         collector.offset_x += margin_left;
         layout_table(&element, &style, rules, collector, break_before);
         collector.offset_x -= margin_left;
+        // Like end_block for a box whose bottom edge does not collapse: the next sibling collapses with it.
+        collector.flush_pending_after();
+        collector.pending_after = style.margin_bottom_pt();
         collector.link = previous_link;
         return effective_after;
     }
@@ -4565,6 +4665,8 @@ struct TableCell<'a> {
 
 #[derive(Clone)]
 struct PreparedCell {
+    /// Height of the laid-out content, without padding.
+    content_height: f32,
     column: usize,
     colspan: usize,
     style: Style,
@@ -4684,11 +4786,7 @@ fn emit_prepared_row(
         let padding_right = cell.style.padding_right_pt();
         let padding_top = cell.style.padding_top_pt();
         let padding_bottom = cell.style.padding_bottom_pt();
-        let content_height = cell
-            .lines
-            .iter()
-            .map(|line| line.space_before + line.height + line.space_after)
-            .sum::<f32>();
+        let content_height = cell.content_height;
         let free =
             (row.height - content_height - padding_top - padding_bottom - cell.collapsed_top).max(0.0);
         let content_offset = match cell.style.vertical_align {
@@ -4742,6 +4840,7 @@ fn emit_prepared_row(
             align_width: None,
             visible: !collector.block.hidden,
             effects: Vec::new(),
+            box_extend: [0.0; 2],
         };
         collector.push_line(box_line);
 
@@ -4752,6 +4851,35 @@ fn emit_prepared_row(
             collector.push_line(line);
         }
     }
+}
+
+/// Auto-layout column widths when some columns have a percentage width, as dompdf does:
+/// those take their share of `available` (never below their longest word), the other
+/// columns split what is left by their desired width. All-percent columns that do not
+/// add up to the table width are scaled to fill it.
+fn percent_column_widths(percent: &[Option<f32>], desired: &[f32], minimum: &[f32], available: f32) -> Vec<f32> {
+    let mut widths: Vec<f32> = percent
+        .iter()
+        .zip(minimum)
+        .map(|(share, min)| share.map_or(0.0, |share| (available * share / 100.0).max(*min)))
+        .collect();
+    let used: f32 = widths.iter().sum();
+    let auto: Vec<usize> = (0..widths.len()).filter(|&column| percent[column].is_none()).collect();
+    if auto.is_empty() {
+        if used > 0.0 && used < available {
+            for width in &mut widths {
+                *width *= available / used;
+            }
+        }
+    } else {
+        let remaining = (available - used).max(0.0);
+        let wanted: f32 = auto.iter().map(|&column| desired[column]).sum();
+        for &column in &auto {
+            let share = if wanted > 0.0 { desired[column] / wanted } else { 1.0 / auto.len() as f32 };
+            widths[column] = (remaining * share).max(minimum[column]).max(1.0);
+        }
+    }
+    widths
 }
 
 /// Width of a `<col>` or `<colgroup>` from CSS or its `width` attribute, if any.
@@ -4818,14 +4946,13 @@ fn layout_table<'a>(
         .descendants()
         .filter_map(ElementRef::wrap)
         .filter(|row| {
+            // Only ancestors below this table count: a table nested in a cell has the outer table above it too.
             display_of(row) == Display::TableRow
                 && !row
                     .ancestors()
                     .filter_map(ElementRef::wrap)
-                    .any(|ancestor| {
-                        !std::ptr::eq(ancestor.value(), table.value())
-                            && display_of(&ancestor) == Display::Table
-                    })
+                    .take_while(|ancestor| !std::ptr::eq(ancestor.value(), table.value()))
+                    .any(|ancestor| display_of(&ancestor) == Display::Table)
         })
         .collect::<Vec<_>>();
     let row_styles = rows
@@ -4928,6 +5055,8 @@ fn layout_table<'a>(
     let mut desired = vec![0.0f32; column_count];
     // Narrowest each column can be: its longest word plus padding (dompdf's min-width).
     let mut minimum = vec![0.0f32; column_count];
+    // `width: 28%` on a cell: the column's share of the table, honoured before auto columns.
+    let mut percent: Vec<Option<f32>> = vec![None; column_count];
     // Half of the outer left and right collapsed borders, which dompdf keeps out of the columns.
     let mut collapsed_outer = [0.0f32; 2];
     let mut measured = HashSet::new();
@@ -4978,6 +5107,14 @@ fn layout_table<'a>(
                     .fold(0.0f32, f32::max);
                 desired[column_index] = desired[column_index].max(needed);
                 minimum[column_index] = minimum[column_index].max(longest_word + padding);
+                let cell_percent = cell_style
+                    .width
+                    .or_else(|| cell.element.attr("width").and_then(parse_length))
+                    .filter(|length| length.unit == Unit::Percent)
+                    .map(|length| length.value);
+                if let Some(value) = cell_percent {
+                    percent[column_index] = Some(percent[column_index].map_or(value, |old: f32| old.max(value)));
+                }
             } else {
                 // dompdf Cellmap: a spanning cell widens its columns evenly, only when together they are too narrow.
                 let span = column_index..(column_index + cell.colspan).min(column_count);
@@ -5045,6 +5182,8 @@ fn layout_table<'a>(
                 }
             })
             .collect::<Vec<_>>()
+    } else if percent.iter().any(Option::is_some) {
+        percent_column_widths(&percent, &desired, &minimum, available)
     } else {
         let desired_total: f32 = desired.iter().sum();
         let minimum_total: f32 = minimum.iter().sum();
@@ -5059,6 +5198,9 @@ fn layout_table<'a>(
                 .zip(&minimum)
                 .map(|(max, min)| min + increment * (max - min) / table_delta)
                 .collect::<Vec<_>>()
+        } else if available <= minimum_total {
+            // Like dompdf: columns never go below their longest word; the table overflows instead of words overlapping.
+            minimum.iter().map(|width| width.max(1.0)).collect::<Vec<_>>()
         } else {
             desired
                 .iter()
@@ -5072,6 +5214,7 @@ fn layout_table<'a>(
         .filter(|row| {
             row.ancestors()
                 .filter_map(ElementRef::wrap)
+                .take_while(|ancestor| !std::ptr::eq(ancestor.value(), table.value()))
                 .any(|ancestor| display_of(&ancestor) == Display::TableHeaderGroup)
                 || display_of(row) == Display::TableHeaderGroup
         })
@@ -5157,11 +5300,14 @@ fn layout_table<'a>(
             collector.block = BlockStyle::default();
 
             collector.suppress_breaks += 1;
+            // Percent widths inside the cell (a nested `width:100%` table) are of the cell, not the page.
+            let mut cell_parent = cell_style.clone();
+            cell_parent.containing_width = content_width;
             for child in cell.element.children() {
                 if let Some(child_element) = ElementRef::wrap(child) {
                     walk(
                         child_element,
-                        &cell_style,
+                        &cell_parent,
                         rules,
                         collector,
                         PageBreak::Auto,
@@ -5173,16 +5319,15 @@ fn layout_table<'a>(
             collector.flush_line();
             collector.suppress_breaks -= 1;
             collector.offset_x = saved_offset_x;
+            // The cursor is the content height. Summing lines double-counts a nested table,
+            // whose cell boxes and their text are separate lines at the same height.
+            let content_height = collector.cursor;
 
             let mut lines = collector.pages.pop().expect("cell page").lines;
+            // Borders and backgrounds here belong to the cell's children (a heading rule, a nested
+            // table); the cell's own box is drawn by emit_prepared_row.
             for line in &mut lines {
-                line.background = None;
-                line.background_image = None;
-                line.border = None;
-                line.outline = None;
-                line.background_width = None;
                 line.opacity *= cell_style.opacity;
-                line.border_radius = cell_style.border_radius;
             }
             collector.pages.truncate(saved_pages);
             collector.anchors.truncate(saved_anchors);
@@ -5197,16 +5342,13 @@ fn layout_table<'a>(
             collector.pending_after = saved_pending_after;
             collector.block = saved_block;
 
-            let content_height = lines
-                .iter()
-                .map(|line| line.space_before + line.height + line.space_after)
-                .sum::<f32>();
             // dompdf places collapsed cell text one top border below the row top, and that border adds to the row height.
             let (collapsed_top, collapsed_left) = match (&cell_style.border, style.border_collapse) {
                 (Some(border), BorderCollapse::Collapse) => (border.side_width(0), border.side_width(3)),
                 _ => (0.0, 0.0),
             };
             let prepared_cell = PreparedCell {
+                content_height,
                 column: column_index,
                 colspan: cell.colspan,
                 style: cell_style,
@@ -5366,10 +5508,8 @@ fn layout_overlay<'a>(
     collector.flush_line();
     collector.suppress_breaks -= 1;
 
-    let mut lines = collector.pages.pop().expect("overlay page").lines;
-    for line in &mut lines {
-        line.opacity *= style.opacity;
-    }
+    // Lines already carry style.opacity: push_line multiplies in the overlay's BlockStyle opacity.
+    let lines = collector.pages.pop().expect("overlay page").lines;
     collector.pages.truncate(saved_pages);
     collector.anchors.truncate(saved_anchors);
     collector.bookmarks.truncate(saved_bookmarks);
@@ -5420,11 +5560,14 @@ fn layout_overlay<'a>(
         .map(|height| height + padding_top + padding_bottom + border_height)
         .unwrap_or((content_height + padding_top + padding_bottom).max(1.0));
 
-    let resolve = |value: Option<Length>| {
+    // Percent offsets are of the containing block: its width for left/right, its height for top/bottom.
+    let resolve_in = |value: Option<Length>, containing: f32| {
         value
-            .map(|length| length.resolve_with(style.font_size, style.px_scale))
+            .map(|length| length.resolve_with_size(style.font_size, containing, style.px_scale))
             .unwrap_or(0.0)
     };
+    let resolve = |value: Option<Length>| resolve_in(value, saved_max);
+    let resolve_y = |value: Option<Length>| resolve_in(value, saved_page_height);
     let (x, y) = if let Some(side) = float {
         let stacked_top = collector
             .floats
@@ -5453,9 +5596,9 @@ fn layout_overlay<'a>(
             0.0
         };
         let y = if let Some(top) = style.offset_top {
-            resolve(Some(top))
+            resolve_y(Some(top))
         } else if style.offset_bottom.is_some() {
-            saved_page_height - box_height - resolve(style.offset_bottom)
+            saved_page_height - box_height - resolve_y(style.offset_bottom)
         } else {
             0.0
         };
@@ -5509,6 +5652,7 @@ fn layout_overlay<'a>(
             align_width: None,
             visible: !style.visibility_hidden,
             effects: Vec::new(),
+            box_extend: [0.0; 2],
         },
     });
 
@@ -5521,6 +5665,19 @@ fn layout_overlay<'a>(
             z: style.z_index,
             line,
         });
+    }
+    // Positioned boxes skip apply_block_effects, so their `transform` is attached here.
+    if !style.transform.is_empty() {
+        let matrix = transform_matrix(&style.transform, box_width, box_height, style.font_size, style.px_scale);
+        let origin_x = style.transform_origin[0].resolve_with_size(style.font_size, box_width, style.px_scale);
+        let origin_y = style.transform_origin[1].resolve_with_size(style.font_size, box_height, style.px_scale);
+        let effect = Effect::Transform {
+            origin: [x + origin_x, y + origin_y],
+            matrix,
+        };
+        for overlay in &mut overlays[first_new..] {
+            overlay.line.effects.insert(0, effect.clone());
+        }
     }
     if style.position == Position::Fixed {
         let repeated = overlays[first_new..].to_vec();

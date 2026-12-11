@@ -38,6 +38,7 @@ fn help() {
     println!("  --font-height-ratio N  Font height ratio, dompdf fontHeightRatio (default: 1.1)");
     println!("  --debug-layout  Draw red boxes around each laid-out line");
     println!("  --no-font-subsetting  Embed full fonts instead of only the used glyphs");
+    println!("  --no-tagging   Omit the accessibility structure tree, like dompdf (much smaller long tables)");
     println!("  --help         Show this help");
 }
 
@@ -110,6 +111,7 @@ fn parse_args() -> io::Result<(Options, String, String)> {
             "--font-height-ratio" => options.font_height_ratio(number(args, "--font-height-ratio")?),
             "--debug-layout" => options.debug_layout(),
             "--no-font-subsetting" => options.no_font_subsetting(),
+            "--no-tagging" => options.no_tagging(),
             "--encoding" => options.encoding(&value(args, "--encoding")?),
             _ if arg.starts_with('-') && arg != "-" => {
                 return Err(invalid(format!("unknown option: {arg}")));

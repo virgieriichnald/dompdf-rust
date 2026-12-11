@@ -108,6 +108,8 @@ pub fn read_bytes(src: &str, base: &Path, policy: &ResourcePolicy) -> Option<Vec
         return fetch_remote(src, policy);
     }
 
+    // `file:///abs/path` is a local path (dompdf accepts it); the chroot below still applies.
+    let src = src.strip_prefix("file://").unwrap_or(src);
     let path = base.join(src);
     if let Some(root) = &policy.chroot {
         let root = std::fs::canonicalize(root).ok()?;
@@ -210,6 +212,7 @@ pub struct Options {
     pub font_height_ratio: f32,
     pub debug_layout: bool,
     pub font_subsetting: bool,
+    pub tagged: bool,
 }
 
 impl Default for Options {
@@ -240,6 +243,7 @@ impl Default for Options {
             font_height_ratio: 1.1,
             debug_layout: false,
             font_subsetting: true,
+            tagged: true,
         }
     }
 }
@@ -412,6 +416,13 @@ impl Options {
     /// Embeds only the glyphs that are used (the default). Use this to embed whole fonts.
     pub fn no_font_subsetting(mut self) -> Self {
         self.font_subsetting = false;
+        self
+    }
+
+    /// Leaves out the structure tree (dompdf writes none). It costs ~100 bytes per laid-out
+    /// line, megabytes on long tables. Ignored with `pdf_ua`, which requires tags.
+    pub fn no_tagging(mut self) -> Self {
+        self.tagged = false;
         self
     }
 }

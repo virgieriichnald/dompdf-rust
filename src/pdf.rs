@@ -8,7 +8,7 @@ use pdf_writer::types::{
     FontFlags, PageMode, Quadding, StructRole, SystemInfo, TabOrder, UnicodeCmap,
 };
 use pdf_writer::writers::{Action, StructTreeRoot};
-use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
+use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
 use rand::RngCore;
 
 use crate::css::{
@@ -251,11 +251,11 @@ pub fn write_pdf(document: &Document) -> Vec<u8> {
     next_id += 1;
     let struct_document_id = Ref::new(next_id);
     next_id += 1;
-    let struct_line_count = document
-        .pages
-        .iter()
-        .map(|page| page.lines.len())
-        .sum::<usize>();
+    let struct_line_count = if document.tagged {
+        document.pages.iter().map(|page| page.lines.len()).sum::<usize>()
+    } else {
+        0
+    };
     let struct_line_roles = document
         .pages
         .iter()
@@ -293,9 +293,9 @@ pub fn write_pdf(document: &Document) -> Vec<u8> {
     let mut page_struct_ids = Vec::with_capacity(document.pages.len());
     let mut struct_index = 0usize;
     for page in &document.pages {
-        page_struct_ids
-            .push(struct_element_ids[struct_index..struct_index + page.lines.len()].to_vec());
-        struct_index += page.lines.len();
+        let count = if document.tagged { page.lines.len() } else { 0 };
+        page_struct_ids.push(struct_element_ids[struct_index..struct_index + count].to_vec());
+        struct_index += count;
     }
     let outline_nodes = build_outline_nodes(document, &outline_item_ids);
     let destinations = document
@@ -436,7 +436,7 @@ pub fn write_pdf(document: &Document) -> Vec<u8> {
             list_element.finish();
         }
 
-        for (page_index, page) in document.pages.iter().enumerate() {
+        for (page_index, page) in document.pages.iter().enumerate().filter(|_| document.tagged) {
             for (mcid, line) in page.lines.iter().enumerate() {
                 let parent = if line.struct_role == StructureRole::ListItem {
                     struct_list_id.unwrap_or(struct_document_id)
@@ -557,12 +557,18 @@ pub fn write_pdf(document: &Document) -> Vec<u8> {
         } else {
             asset.pixels.clone()
         };
-        let mut image = pdf.image_xobject(id, pixels.as_slice());
+        // A JPEG has no alpha, so it is the same bytes with or without PDF/A flattening.
+        let (data, filter) = match &asset.jpeg {
+            Some(jpeg) => (jpeg.clone(), Filter::DctDecode),
+            None => (deflate(&pixels), Filter::FlateDecode),
+        };
+        let mut image = pdf.image_xobject(id, data.as_slice());
         image
             .width(asset.width as i32)
             .height(asset.height as i32)
             .color_space_name(Name(b"DeviceRGB"))
-            .bits_per_component(8);
+            .bits_per_component(8)
+            .filter(filter);
         if !document.pdf_a
             && let Some(id) = alpha_id
         {
@@ -573,11 +579,12 @@ pub fn write_pdf(document: &Document) -> Vec<u8> {
         if !document.pdf_a
             && let (Some(id), Some(alpha)) = (alpha_id, asset.alpha.as_ref())
         {
-            pdf.image_xobject(*id, alpha.as_slice())
+            pdf.image_xobject(*id, deflate(alpha).as_slice())
                 .width(asset.width as i32)
                 .height(asset.height as i32)
                 .color_space_name(Name(b"DeviceGray"))
                 .bits_per_component(8)
+                .filter(Filter::FlateDecode)
                 .finish();
         }
     }
@@ -591,7 +598,9 @@ pub fn write_pdf(document: &Document) -> Vec<u8> {
         let content_id = content_ids[page_index];
 
         let content = build_content(page, document, page_index, document.pages.len(), &opacities);
-        pdf.stream(content_id, content.as_slice()).finish();
+        pdf.stream(content_id, deflate(&content).as_slice())
+            .filter(Filter::FlateDecode)
+            .finish();
 
         let mut links = Vec::new();
         for line in &page.lines {
@@ -755,12 +764,16 @@ fn write_embedded_font(
         font.data.clone()
     };
 
+    let packed = deflate(&data);
     if font.is_cff {
-        pdf.stream(refs.file, data.as_slice())
+        pdf.stream(refs.file, packed.as_slice())
+            .filter(Filter::FlateDecode)
             .pair(Name(b"Subtype"), Name(b"CIDFontType0C"))
             .finish();
     } else {
-        pdf.stream(refs.file, data.as_slice())
+        // Length1 is the uncompressed program length.
+        pdf.stream(refs.file, packed.as_slice())
+            .filter(Filter::FlateDecode)
             .pair(Name(b"Length1"), data.len() as i32)
             .finish();
     }
@@ -1581,7 +1594,7 @@ fn build_content(
 
     let mut regular_index = 0usize;
     for (_, is_overlay, line) in drawable {
-        let mcid = (!is_overlay).then_some(regular_index);
+        let mcid = (document.tagged && !is_overlay).then_some(regular_index);
         if mcid.is_some() {
             regular_index += 1;
         }
@@ -1606,15 +1619,18 @@ fn build_content(
 
         let x = line_start_x(line, &page.geometry);
         let line_y = height - margin_top - line.top - line.height;
+        // The box of a block's first and last line takes in the block's vertical padding (and min-height).
+        let box_y = line_y - line.box_extend[1];
+        let box_h = line.height + line.box_extend[0] + line.box_extend[1];
         let line_width = line.background_width.unwrap_or(line.width);
         let border_left = margin_left + line.left;
         let (clip_left, clip_bottom, clip_width, clip_height) = background_box_rect(
             line,
             line.background_clip,
             border_left,
-            line_y,
+            box_y,
             line_width,
-            line.height,
+            box_h,
         );
         let (origin_left, origin_bottom, origin_width, origin_height) =
             if line.background_attachment == BackgroundAttachment::Fixed {
@@ -1629,18 +1645,18 @@ fn build_content(
                     line,
                     line.background_origin,
                     border_left,
-                    line_y,
+                    box_y,
                     line_width,
-                    line.height,
+                    box_h,
                 )
             };
 
         for shadow in line.box_shadow.iter().filter(|_| line.visible) {
             let expand = shadow.spread + shadow.blur * 0.5;
             let shadow_left = border_left + shadow.offset_x - expand;
-            let shadow_bottom = line_y - shadow.offset_y - expand;
+            let shadow_bottom = box_y - shadow.offset_y - expand;
             let shadow_width = line_width + expand * 2.0;
-            let shadow_height = line.height + expand * 2.0;
+            let shadow_height = box_h + expand * 2.0;
             if shadow_width <= 0.0 || shadow_height <= 0.0 {
                 continue;
             }
@@ -1676,13 +1692,13 @@ fn build_content(
                 BackgroundSize::Auto => (natural_width, natural_height),
                 BackgroundSize::Cover => {
                     let scale = line_width / natural_width.max(1.0);
-                    let cover = line.height / natural_height.max(1.0);
+                    let cover = box_h / natural_height.max(1.0);
                     let scale = scale.max(cover);
                     (natural_width * scale, natural_height * scale)
                 }
                 BackgroundSize::Contain => {
                     let scale = line_width / natural_width.max(1.0);
-                    let contain = line.height / natural_height.max(1.0);
+                    let contain = box_h / natural_height.max(1.0);
                     let scale = scale.min(contain);
                     (natural_width * scale, natural_height * scale)
                 }
@@ -1824,9 +1840,9 @@ fn build_content(
                 rounded_rect_path(
                     &mut content,
                     margin_left + line.left + width * 0.5,
-                    line_y + width * 0.5,
+                    box_y + width * 0.5,
                     line_width - width,
-                    line.height - width,
+                    box_h - width,
                     line.border_radius,
                 );
                 content.stroke();
@@ -1853,7 +1869,7 @@ fn build_content(
                         0 => draw_border_side(
                             &mut content,
                             margin_left + line.left,
-                            line_y + line.height - width,
+                            box_y + box_h - width,
                             line_width,
                             width,
                             style,
@@ -1862,8 +1878,8 @@ fn build_content(
                         1 => draw_border_side(
                             &mut content,
                             margin_left + line.left + line_width - width,
-                            line_y,
-                            line.height,
+                            box_y,
+                            box_h,
                             width,
                             style,
                             false,
@@ -1871,7 +1887,7 @@ fn build_content(
                         2 => draw_border_side(
                             &mut content,
                             margin_left + line.left,
-                            line_y,
+                            box_y,
                             line_width,
                             width,
                             style,
@@ -1880,8 +1896,8 @@ fn build_content(
                         _ => draw_border_side(
                             &mut content,
                             margin_left + line.left,
-                            line_y,
-                            line.height,
+                            box_y,
+                            box_h,
                             width,
                             style,
                             false,
@@ -1907,9 +1923,9 @@ fn build_content(
                 .set_fill_rgb(outline.color[0], outline.color[1], outline.color[2])
                 .set_line_width(outline_width);
             let outline_x = margin_left + line.left - outline.offset;
-            let outline_y = line_y - outline.offset;
+            let outline_y = box_y - outline.offset;
             let outline_width_box = line_width + outline.offset * 2.0;
-            let outline_height = line.height + outline.offset * 2.0;
+            let outline_height = box_h + outline.offset * 2.0;
             draw_border_side(
                 &mut content,
                 outline_x,
@@ -2543,6 +2559,14 @@ fn replace_pdf_length(dict: &[u8], length: usize) -> Vec<u8> {
         length.to_string().as_bytes().iter().copied(),
     );
     out
+}
+
+/// Zlib-compresses a stream body for `/FlateDecode`.
+fn deflate(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data).expect("write to Vec");
+    encoder.finish().expect("finish to Vec")
 }
 
 fn encrypt_object(body: &[u8], file_key: &[u8], id: u32, aes: bool) -> Vec<u8> {

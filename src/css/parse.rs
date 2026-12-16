@@ -23,7 +23,7 @@ pub fn parse_styles(
     rules
 }
 
-fn ua_stylesheet() -> String {
+pub(super) fn ua_stylesheet() -> String {
     let clean = strip_comments(UA_CSS);
     let mut output = String::new();
     let mut rest = clean.as_str();
@@ -91,7 +91,7 @@ pub fn parse_page_rules(
     rules
 }
 
-fn stylesheets(
+pub(super) fn stylesheets(
     html: &scraper::Html,
     base: &Path,
     media: &MediaContext,
@@ -130,7 +130,7 @@ fn stylesheets(
     expanded
 }
 
-fn expand_css(
+pub(super) fn expand_css(
     input: &str,
     base: &Path,
     media: &MediaContext,
@@ -173,7 +173,7 @@ fn expand_css(
     }
 }
 
-fn extract_quoted_value(input: &str) -> Option<String> {
+pub(super) fn extract_quoted_value(input: &str) -> Option<String> {
     let text = input.trim();
     let quote = text.chars().next()?;
     if quote != '"' && quote != '\'' {
@@ -183,7 +183,7 @@ fn extract_quoted_value(input: &str) -> Option<String> {
     Some(text[1..end].to_string())
 }
 
-fn import_media(statement: &str) -> &str {
+pub(super) fn import_media(statement: &str) -> &str {
     if let Some(position) = statement.find(')') {
         return statement[position + 1..].trim();
     }
@@ -198,7 +198,7 @@ fn import_media(statement: &str) -> &str {
     ""
 }
 
-fn parse_font_faces_css(input: &str, base: &Path) -> Vec<FontFace> {
+pub(super) fn parse_font_faces_css(input: &str, base: &Path) -> Vec<FontFace> {
     let text = strip_comments(input);
     let mut faces = Vec::new();
     let mut rest = text.as_str();
@@ -254,7 +254,7 @@ fn parse_font_faces_css(input: &str, base: &Path) -> Vec<FontFace> {
     faces
 }
 
-fn parse_counter_styles_css(input: &str) -> Vec<CounterStyle> {
+pub(super) fn parse_counter_styles_css(input: &str) -> Vec<CounterStyle> {
     let clean = strip_comments(input);
     let mut styles = Vec::new();
     let mut rest = clean.as_str();
@@ -316,275 +316,4 @@ fn parse_counter_styles_css(input: &str) -> Vec<CounterStyle> {
     }
 
     styles
-}
-
-pub(super) fn split_css_tokens(input: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut quote = None;
-    let mut depth = 0usize;
-
-    for ch in input.chars() {
-        if let Some(marker) = quote {
-            current.push(ch);
-            if ch == marker {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => {
-                current.push(ch);
-                quote = Some(ch);
-            }
-            '(' => {
-                depth += 1;
-                current.push(ch);
-            }
-            ')' => {
-                depth = depth.saturating_sub(1);
-                current.push(ch);
-            }
-            ch if ch.is_whitespace() && depth == 0 => {
-                if !current.is_empty() {
-                    tokens.push(current.trim_matches(['"', '\'']).to_string());
-                    current.clear();
-                }
-            }
-            _ => current.push(ch),
-        }
-    }
-    if !current.is_empty() {
-        tokens.push(current.trim_matches(['"', '\'']).to_string());
-    }
-    tokens
-}
-
-pub(super) fn split_comma_list(input: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut quote = None;
-    let mut depth = 0usize;
-
-    for ch in input.chars() {
-        if let Some(marker) = quote {
-            current.push(ch);
-            if ch == marker {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => {
-                current.push(ch);
-                quote = Some(ch);
-            }
-            '(' => {
-                depth += 1;
-                current.push(ch);
-            }
-            ')' => {
-                depth = depth.saturating_sub(1);
-                current.push(ch);
-            }
-            ',' if depth == 0 => {
-                if !current.trim().is_empty() {
-                    parts.push(current.trim().to_string());
-                }
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
-    }
-    if !current.trim().is_empty() {
-        parts.push(current.trim().to_string());
-    }
-    parts
-}
-
-pub fn parse_css(input: &str, order: &mut usize, media: &MediaContext, origin: u32) -> Vec<Rule> {
-    let clean = strip_comments(input);
-    let mut rules = Vec::new();
-    let mut rest = clean.as_str();
-
-    while rest.contains('{') {
-        let Some((prelude, body, end)) = find_block(rest, 0) else {
-            break;
-        };
-        rest = &rest[end..];
-
-        if let Some(query) = prelude.strip_prefix("@media") {
-            if media_matches(query.trim(), media) {
-                rules.extend(parse_css(&body, order, media, origin));
-            }
-            continue;
-        }
-
-        if prelude.is_empty() || prelude.starts_with('@') {
-            continue;
-        }
-
-        let declarations = parse_declarations_detailed(&body);
-        if declarations.is_empty() {
-            continue;
-        }
-
-        for raw in split_top_level(&prelude, ',') {
-            let (text, pseudo) = split_pseudo_element(raw.trim());
-            if let Ok(selector) = Selector::parse(text) {
-                rules.push(Rule {
-                    selectors: vec![selector],
-                    subject_tag: subject_tag(text),
-                    declarations: declarations.clone(),
-                    specificity: specificity(text),
-                    order: *order,
-                    origin,
-                    pseudo,
-                });
-                *order += 1;
-            }
-        }
-    }
-
-    rules
-}
-
-fn split_top_level(input: &str, delimiter: char) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut depth = 0usize;
-
-    for ch in input.chars() {
-        match ch {
-            '(' | '[' => {
-                depth += 1;
-                current.push(ch);
-            }
-            ')' | ']' => {
-                depth = depth.saturating_sub(1);
-                current.push(ch);
-            }
-            ch if ch == delimiter && depth == 0 => {
-                parts.push(std::mem::take(&mut current));
-            }
-            _ => current.push(ch),
-        }
-    }
-    if !current.is_empty() {
-        parts.push(current);
-    }
-
-    parts
-}
-
-pub(super) fn find_block(input: &str, start: usize) -> Option<(String, String, usize)> {
-    let bytes = input.as_bytes();
-    let mut open = start;
-    while open < bytes.len() && bytes[open] != b'{' {
-        open += 1;
-    }
-    if open == bytes.len() {
-        return None;
-    }
-
-    let mut depth = 1usize;
-    let mut cursor = open + 1;
-    while cursor < bytes.len() && depth > 0 {
-        match bytes[cursor] {
-            b'{' => depth += 1,
-            b'}' => depth -= 1,
-            _ => {}
-        }
-        cursor += 1;
-    }
-    if depth != 0 {
-        return None;
-    }
-
-    Some((
-        input[start..open].trim().to_string(),
-        input[open + 1..cursor - 1].to_string(),
-        cursor,
-    ))
-}
-
-pub fn parse_declarations(input: &str) -> Vec<(String, String)> {
-    parse_declarations_detailed(input)
-        .into_iter()
-        .map(|declaration| (declaration.property, declaration.value))
-        .collect()
-}
-
-fn split_declarations(input: &str) -> Vec<&str> {
-    let mut result = Vec::new();
-    let mut start = 0usize;
-    let mut quote = None;
-    let mut depth = 0i32;
-    for (index, ch) in input.char_indices() {
-        if let Some(marker) = quote {
-            if ch == marker {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ';' if depth == 0 => {
-                result.push(&input[start..index]);
-                start = index + 1;
-            }
-            _ => {}
-        }
-    }
-    result.push(&input[start..]);
-    result
-}
-
-pub fn parse_declarations_detailed(input: &str) -> Vec<Declaration> {
-    split_declarations(input)
-        .into_iter()
-        .filter_map(|item| {
-            let (property, value) = item.split_once(':')?;
-            let property = property.trim().to_ascii_lowercase();
-            let value = value.trim();
-            let important = value.to_ascii_lowercase().ends_with("!important");
-            let value = if important {
-                value[..value.len() - "!important".len()].trim()
-            } else {
-                value
-            };
-            if property.is_empty() || value.is_empty() {
-                None
-            } else {
-                Some(Declaration {
-                    property,
-                    value: value.to_string(),
-                    important,
-                })
-            }
-        })
-        .collect()
-}
-
-pub(super) fn strip_comments(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch == '/' && chars.peek() == Some(&'*') {
-            chars.next();
-            while let Some(next) = chars.next() {
-                if next == '*' && chars.peek() == Some(&'/') {
-                    chars.next();
-                    break;
-                }
-            }
-        } else {
-            output.push(ch);
-        }
-    }
-
-    output
 }

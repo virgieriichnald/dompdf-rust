@@ -312,10 +312,17 @@ pub fn write_pdf(document: &Document) -> Vec<u8> {
         .collect::<Vec<_>>();
 
     {
+        // With encryption on, destination keys are hashed: PDF names are not encrypted.
+        let hide_names = encrypts(document);
         let mut dictionary = pdf.destinations(destinations_id);
         for (name, page_index, top) in &destinations {
+            let key = if hide_names {
+                hidden_name("dest", name)
+            } else {
+                name.clone()
+            };
             dictionary
-                .insert(Name(name.as_bytes()))
+                .insert(Name(key.as_bytes()))
                 .page(page_ids[*page_index])
                 .xyz(0.0, *top, Some(0.0));
         }
@@ -524,7 +531,14 @@ pub fn write_pdf(document: &Document) -> Vec<u8> {
             let bold = index == 1 || index == 3;
             let italic = index >= 2;
             if let Some(font) = load_pdf_a_font(bold, italic) {
-                write_embedded_font(&mut pdf, &font, refs, &used_chars, document.font_subsetting);
+                write_embedded_font(
+                    &mut pdf,
+                    &font,
+                    refs,
+                    &used_chars,
+                    document.font_subsetting,
+                    encrypts(document),
+                );
             }
         }
     } else {
@@ -583,7 +597,14 @@ pub fn write_pdf(document: &Document) -> Vec<u8> {
     }
 
     for (font, refs) in document.fonts.iter().zip(font_refs.iter()) {
-        write_embedded_font(&mut pdf, font, refs, &used_chars, document.font_subsetting);
+        write_embedded_font(
+            &mut pdf,
+            font,
+            refs,
+            &used_chars,
+            document.font_subsetting,
+            encrypts(document),
+        );
     }
 
     for (page_index, page) in document.pages.iter().enumerate() {
@@ -660,6 +681,7 @@ pub fn write_pdf(document: &Document) -> Vec<u8> {
                                     },
                                 },
                             },
+                            encrypts(document),
                         );
                         form_widgets.push(id);
                         form_index += 1;
@@ -723,7 +745,7 @@ pub fn write_pdf(document: &Document) -> Vec<u8> {
         .count(page_ids.len() as i32);
 
     let bytes = pdf.finish();
-    if document.pdf_a || document.pdf_ua || document.user_password.is_some() {
+    if document.pdf_a || document.pdf_ua || encrypts(document) {
         postprocess_pdf(bytes, document)
     } else {
         bytes
@@ -736,7 +758,13 @@ fn write_embedded_font(
     refs: &FontRefs,
     used_chars: &HashSet<char>,
     subset: bool,
+    hide_names: bool,
 ) {
+    let family = if hide_names {
+        hidden_name("Font", &font.family)
+    } else {
+        font.family.clone()
+    };
     let info = SystemInfo {
         registry: Str(b"Adobe"),
         ordering: Str(b"Identity"),
@@ -766,7 +794,7 @@ fn write_embedded_font(
     }
 
     let mut cmap = UnicodeCmap::<u16>::new(Name(b"Custom"), info);
-    for (&ch, &glyph) in &font.glyphs {
+    for (ch, glyph) in sorted_glyphs(font) {
         if used_chars.contains(&ch) {
             cmap.pair(glyph, ch);
         }
@@ -776,7 +804,7 @@ fn write_embedded_font(
 
     let mut descriptor = pdf.font_descriptor(refs.descriptor);
     descriptor
-        .name(Name(font.family.as_bytes()))
+        .name(Name(family.as_bytes()))
         .flags(FontFlags::NON_SYMBOLIC)
         .bbox(Rect::new(
             0.0,
@@ -802,13 +830,13 @@ fn write_embedded_font(
     } else {
         CidFontType::Type2
     })
-    .base_font(Name(font.family.as_bytes()))
+    .base_font(Name(family.as_bytes()))
     .system_info(info)
     .font_descriptor(refs.descriptor)
     .cid_to_gid_map_predefined(Name(b"Identity"));
     {
         let mut widths = cid.widths();
-        for (&ch, &glyph) in &font.glyphs {
+        for (ch, glyph) in sorted_glyphs(font) {
             if used_chars.contains(&ch) {
                 let width = font.advance.get(&ch).copied().unwrap_or(0.5) * 1000.0;
                 widths.consecutive(glyph, [width]);
@@ -819,11 +847,27 @@ fn write_embedded_font(
     cid.finish();
 
     pdf.type0_font(refs.type0)
-        .base_font(Name(font.family.as_bytes()))
+        .base_font(Name(family.as_bytes()))
         .encoding_predefined(Name(b"Identity-H"))
         .descendant_font(refs.cid)
         .to_unicode(refs.to_unicode)
         .finish();
+}
+
+// HashMap order varies between runs; sorted order keeps the output reproducible.
+// Encryption does not cover PDF names, so with encryption on, names built from document text are hashed.
+fn hidden_name(prefix: &str, text: &str) -> String {
+    format!("{prefix}{}", hex_string(&md5(text.as_bytes())))
+}
+
+fn sorted_glyphs(font: &crate::layout::EmbeddedFont) -> Vec<(char, u16)> {
+    let mut glyphs: Vec<(char, u16)> = font
+        .glyphs
+        .iter()
+        .map(|(&ch, &glyph)| (ch, glyph))
+        .collect();
+    glyphs.sort_unstable();
+    glyphs
 }
 
 fn collect_used_chars(document: &Document) -> HashSet<char> {
@@ -892,8 +936,20 @@ fn write_form_field(
     rect: Rect,
     control: &FormControl,
     refs: FormRefs<'_>,
+    hide_names: bool,
 ) {
     let id = refs.field;
+    // Radio on-state: a PDF name, so with encryption on it is hashed (see hidden_name).
+    let radio_on = match control {
+        FormControl::Radio { value, .. } => {
+            if hide_names {
+                hidden_name("On", value)
+            } else {
+                value.clone()
+            }
+        }
+        _ => String::new(),
+    };
     let appearances = refs.appearances;
     let font = refs.font;
     let width = rect.x2 - rect.x1;
@@ -908,9 +964,11 @@ fn write_form_field(
     };
     let state = match control {
         FormControl::CheckBox { checked, .. } => Name(if *checked { b"Yes" } else { b"Off" }),
-        FormControl::Radio { value, checked, .. } => {
-            Name(if *checked { value.as_bytes() } else { b"Off" })
-        }
+        FormControl::Radio { checked, .. } => Name(if *checked {
+            radio_on.as_bytes()
+        } else {
+            b"Off"
+        }),
         _ => Name(b"Off"),
     };
     write_form_appearance(pdf, appearances.0, width, height, control, checked, font);
@@ -975,9 +1033,9 @@ fn write_form_field(
                 .checkbox_value(value())
                 .checkbox_default_value(value());
         }
-        FormControl::Radio { value, checked, .. } => {
+        FormControl::Radio { checked, .. } => {
             let state = if *checked {
-                Name(value.as_bytes())
+                Name(radio_on.as_bytes())
             } else {
                 Name(b"Off")
             };
@@ -1048,7 +1106,11 @@ fn write_form_field(
             .appearance()
             .normal()
             .streams()
-            .pairs([(state, appearances.0), (Name(b"Off"), appearances.1)]);
+            .pairs(if state.0 == b"Off" {
+                vec![(state, appearances.0)]
+            } else {
+                vec![(state, appearances.0), (Name(b"Off"), appearances.1)]
+            });
     } else {
         widget.appearance().normal().stream(appearances.0);
     }
@@ -2242,11 +2304,11 @@ struct TrailerInfo {
 fn postprocess_pdf(mut bytes: Vec<u8>, document: &Document) -> Vec<u8> {
     let (mut prefix, mut objects, trailer) = match parse_pdf_parts(&bytes) {
         Some(parts) => parts,
-        None => return bytes,
+        None => return refuse_plaintext(bytes, document),
     };
     let trailer_info = match parse_trailer(&trailer) {
         Some(info) => info,
-        None => return bytes,
+        None => return refuse_plaintext(bytes, document),
     };
     let mut size = trailer_info.size;
     if document.pdf_a && prefix.starts_with(b"%PDF-1.") {
@@ -2267,7 +2329,7 @@ fn postprocess_pdf(mut bytes: Vec<u8>, document: &Document) -> Vec<u8> {
         metadata_id = Some(size);
         size += 1;
     }
-    let encrypt_id = if document.user_password.is_some() {
+    let encrypt_id = if encrypts(document) {
         let id = size;
         size += 1;
         Some(id)
@@ -2342,7 +2404,8 @@ fn postprocess_pdf(mut bytes: Vec<u8>, document: &Document) -> Vec<u8> {
                 &encryption.file_key,
                 object.id,
                 encryption.aes,
-            );
+            )
+            .unwrap_or_else(|| refuse_plaintext_panic());
         }
     }
     objects.extend(extras);
@@ -2523,7 +2586,7 @@ fn aes_cbc_encrypt_with_iv(data: &[u8], key: &[u8], iv: &[u8; 16]) -> Vec<u8> {
 }
 
 fn replace_pdf_length(dict: &[u8], length: usize) -> Vec<u8> {
-    let Some(pos) = find_subslice(dict, b"/Length") else {
+    let Some((pos, _)) = next_top_keyword(dict, 0, &[b"/Length"]) else {
         return dict.to_vec();
     };
     let mut start = pos + b"/Length".len();
@@ -2545,45 +2608,25 @@ fn replace_pdf_length(dict: &[u8], length: usize) -> Vec<u8> {
     out
 }
 
-fn encrypt_object(body: &[u8], file_key: &[u8], id: u32, aes: bool) -> Vec<u8> {
+fn encrypt_object(body: &[u8], file_key: &[u8], id: u32, aes: bool) -> Option<Vec<u8>> {
     let key = object_key(file_key, id, aes);
-    if let Some(stream_pos) = find_subslice(body, b"stream") {
-        let mut data_start = stream_pos + 6;
-        if body.get(data_start) == Some(&b'\r') {
-            data_start += 1;
-        }
-        if body.get(data_start) == Some(&b'\n') {
-            data_start += 1;
-        }
-        if let Some(rel) = find_subslice(&body[data_start..], b"endstream") {
-            let stream_end = data_start + rel;
-            let mut data_end = stream_end;
-            if data_end > data_start && body[data_end - 1] == b'\n' {
-                data_end -= 1;
-            }
-            if data_end > data_start && body[data_end - 1] == b'\r' {
-                data_end -= 1;
-            }
-            let eol_start = data_end;
-            let (mut out, payload) = if aes {
-                let payload = aes_cbc_encrypt(&body[data_start..eol_start], &key);
-                (
-                    replace_pdf_length(&body[..stream_pos], payload.len()),
-                    payload,
-                )
-            } else {
-                (
-                    encrypt_pdf_strings(&body[..stream_pos], &key, false),
-                    rc4(&body[data_start..eol_start], &key),
-                )
-            };
-            out.extend_from_slice(&body[stream_pos..data_start]);
-            out.extend_from_slice(&payload);
-            out.extend_from_slice(&body[eol_start..]);
-            return out;
-        }
-    }
-    encrypt_pdf_strings(body, &key, aes)
+    let Some((stream_pos, _)) = next_top_keyword(body, 0, &[b"stream"]) else {
+        return Some(encrypt_pdf_strings(body, &key, aes));
+    };
+    let (data_start, data_end, _) = stream_layout(body, 0, stream_pos)?;
+    let payload = if aes {
+        aes_cbc_encrypt(&body[data_start..data_end], &key)
+    } else {
+        rc4(&body[data_start..data_end], &key)
+    };
+    let mut out = replace_pdf_length(
+        &encrypt_pdf_strings(&body[..stream_pos], &key, aes),
+        payload.len(),
+    );
+    out.extend_from_slice(&body[stream_pos..data_start]);
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&body[data_end..]);
+    Some(out)
 }
 
 fn encrypt_pdf_strings(body: &[u8], key: &[u8], aes: bool) -> Vec<u8> {
@@ -2870,8 +2913,7 @@ fn parse_pdf_parts(bytes: &[u8]) -> Option<(Vec<u8>, Vec<PdfObject>, Vec<u8>)> {
             continue;
         }
         let body_start = marker + 4;
-        let end_rel = find_subslice(&bytes[body_start..], b"endobj")?;
-        let body_end = body_start + end_rel;
+        let body_end = object_body_end(bytes, body_start)?;
         let body = bytes[body_start..body_end].to_vec();
         if objects.is_empty() {
             prefix_end = line_start;
@@ -2939,6 +2981,136 @@ fn insert_dict_entry(objects: &mut [PdfObject], id: u32, entry: &str) {
         object
             .body
             .splice(pos..pos, entry.as_bytes().iter().copied());
+    }
+}
+
+// An owner password alone also encrypts (with an empty user password); otherwise it would be ignored silently.
+fn encrypts(document: &Document) -> bool {
+    document.user_password.is_some() || document.owner_password.is_some()
+}
+
+// Encryption was requested, so the plaintext must never leave: stop instead.
+fn refuse_plaintext(bytes: Vec<u8>, document: &Document) -> Vec<u8> {
+    if encrypts(document) {
+        refuse_plaintext_panic();
+    }
+    bytes
+}
+
+fn refuse_plaintext_panic() -> ! {
+    panic!("html2pdf-rs: encrypted PDF could not be rewritten safely; refusing to emit plaintext")
+}
+
+fn is_token_boundary(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || b"()<>[]{}/%".contains(&byte)
+}
+
+// First top-level keyword (outside strings and hex strings) at or after `start`:
+// its index and its position in `kws`. Names such as /stream are not matched.
+fn next_top_keyword(bytes: &[u8], start: usize, kws: &[&[u8]]) -> Option<(usize, usize)> {
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                i = skip_literal_string(bytes, i)?;
+                continue;
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'<') => {
+                i += 2;
+                continue;
+            }
+            b'<' => {
+                i = bytes[i..].iter().position(|byte| *byte == b'>')? + i + 1;
+                continue;
+            }
+            _ => {}
+        }
+        for (index, kw) in kws.iter().enumerate() {
+            let before_ok =
+                i == 0 || bytes[i - 1].is_ascii_whitespace() || b">])}<".contains(&bytes[i - 1]);
+            if bytes[i..].starts_with(kw)
+                && before_ok
+                && bytes
+                    .get(i + kw.len())
+                    .is_none_or(|byte| is_token_boundary(*byte))
+            {
+                return Some((i, index));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+// Index just after the literal string that starts at `start`, honouring escapes and nesting.
+fn skip_literal_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+// Data range of the stream whose `stream` keyword is at `keyword`, and the index after its
+// `endstream`. The length comes from /Length, so content such as 'endstream' cannot end it.
+fn stream_layout(bytes: &[u8], dict_start: usize, keyword: usize) -> Option<(usize, usize, usize)> {
+    let (length_pos, _) = next_top_keyword(&bytes[..keyword], dict_start, &[b"/Length"])?;
+    let mut p = length_pos + b"/Length".len();
+    while p < keyword && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    let digits_start = p;
+    while p < keyword && bytes[p].is_ascii_digit() {
+        p += 1;
+    }
+    let length: usize = std::str::from_utf8(&bytes[digits_start..p])
+        .ok()?
+        .parse()
+        .ok()?;
+    let mut data_start = keyword + b"stream".len();
+    if bytes.get(data_start) == Some(&b'\r') {
+        data_start += 1;
+    }
+    if bytes.get(data_start) == Some(&b'\n') {
+        data_start += 1;
+    }
+    let data_end = data_start.checked_add(length)?;
+    if data_end > bytes.len() {
+        return None;
+    }
+    let mut after = data_end;
+    while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+        after += 1;
+    }
+    if !bytes[after..].starts_with(b"endstream") {
+        return None;
+    }
+    Some((data_start, data_end, after + b"endstream".len()))
+}
+
+// Index of the `endobj` that closes the object body starting at `start`.
+// Stream data is skipped by its /Length, so 'endobj' inside it does not end the object.
+fn object_body_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    loop {
+        let (keyword, which) = next_top_keyword(bytes, i, &[b"stream", b"endobj"])?;
+        if which == 1 {
+            return Some(keyword);
+        }
+        let (_, _, after) = stream_layout(bytes, i, keyword)?;
+        i = after;
     }
 }
 
@@ -3115,5 +3287,35 @@ mod tests {
             objects[0].body,
             b"<< /MarkInfo << /Marked true >> /Lang (id)\n>>\n"
         );
+    }
+
+    #[test]
+    fn object_body_end_skips_endobj_in_stream_data_and_strings() {
+        let object = b"<< /Title (x endobj y) /Length 20 >>\nstream\n(endobj) endobj junk\nendstream\nendobj\n";
+        assert_eq!(object_body_end(object, 0), Some(object.len() - 7));
+    }
+
+    #[test]
+    fn next_top_keyword_ignores_names_and_strings() {
+        assert_eq!(
+            next_top_keyword(b"/stream (stream) stream", 0, &[b"stream"]),
+            Some((17, 0))
+        );
+    }
+
+    #[test]
+    fn encrypt_object_refuses_a_stream_whose_length_is_wrong() {
+        let body = b"<< /Length 99 >>\nstream\nabc\nendstream";
+        assert!(encrypt_object(body, b"secretkey", 1, true).is_none());
+        assert!(encrypt_object(body, b"secretkey", 1, false).is_none());
+    }
+
+    #[test]
+    fn encrypt_object_replaces_length_and_keeps_endstream() {
+        let body = b"<< /Length 3 >>\nstream\nabc\nendstream";
+        let out = encrypt_object(body, b"secretkey", 1, true).unwrap();
+        assert!(out.starts_with(b"<< /Length 32 >>\nstream\n"));
+        assert!(out.ends_with(b"\nendstream"));
+        assert!(!out.windows(3).any(|window| window == b"abc"));
     }
 }

@@ -2739,3 +2739,118 @@ fn local_files_outside_the_document_folder_need_a_chroot() {
 
     assert_eq!((inside, outside, outside_widened), (1, 0, 1));
 }
+
+#[test]
+fn encryption_hides_text_when_content_contains_endobj() {
+    let options = html2pdf_rs::Options::default()
+        .encrypt_aes("secret")
+        .title("endobj obj SECRETTITLEONE");
+    let pdf = html2pdf_rs::render_html_with_options(
+        "<p>endobj obj SECRETBODYONE</p>",
+        std::path::Path::new("."),
+        &options,
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+
+    assert!(raw.contains("/Encrypt "), "missing Encrypt entry");
+    assert!(
+        !raw.contains("SECRETBODYONE"),
+        "page text left in plaintext"
+    );
+    assert!(!raw.contains("SECRETTITLEONE"), "title left in plaintext");
+}
+
+#[test]
+fn encryption_hides_text_after_endstream_in_page_text() {
+    let options = html2pdf_rs::Options::default().encrypt_aes("secret");
+    let pdf = html2pdf_rs::render_html_with_options(
+        "<p>endstream SECRETBODYTWO</p>",
+        std::path::Path::new("."),
+        &options,
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+
+    assert!(
+        !raw.contains("SECRETBODYTWO"),
+        "page text left in plaintext"
+    );
+}
+
+#[test]
+fn encryption_hides_metadata_strings_when_keywords_contain_stream() {
+    let options = html2pdf_rs::Options::default()
+        .encrypt_aes("secret")
+        .title("SECRETTITLE")
+        .keywords("stream endstream SECRETKEYWORD");
+    let pdf =
+        html2pdf_rs::render_html_with_options("<p>Halo</p>", std::path::Path::new("."), &options);
+    let raw = String::from_utf8_lossy(&pdf);
+
+    assert!(!raw.contains("SECRETTITLE"), "title left in plaintext");
+    assert!(!raw.contains("SECRETKEYWORD"), "keywords left in plaintext");
+}
+
+#[test]
+fn encryption_rc4_hides_text_when_content_contains_endstream() {
+    let options = html2pdf_rs::Options::default()
+        .encrypt("secret")
+        .rc4()
+        .title("endobj obj SECRETTITLETHREE");
+    let pdf = html2pdf_rs::render_html_with_options(
+        "<p>endstream SECRETBODYTHREE</p>",
+        std::path::Path::new("."),
+        &options,
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+
+    assert!(raw.contains("/V 1 /R 2"), "missing RC4 revision");
+    assert!(
+        !raw.contains("SECRETBODYTHREE"),
+        "page text left in plaintext"
+    );
+    assert!(!raw.contains("SECRETTITLETHREE"), "title left in plaintext");
+}
+
+#[test]
+fn pdf_a_output_is_reproducible() {
+    let html = "<h1>Heading</h1><p>Teks dengan glyph beragam: ABCabc 0123 ßüé</p><table border=1><tr><td>1</td><td>2</td></tr></table>";
+    let options = html2pdf_rs::Options::default().pdf_a();
+    let first = html2pdf_rs::render_html_with_options(html, std::path::Path::new("."), &options);
+    for _ in 0..3 {
+        let again =
+            html2pdf_rs::render_html_with_options(html, std::path::Path::new("."), &options);
+        assert!(first == again, "PDF/A output changed between runs");
+    }
+}
+
+#[test]
+fn owner_password_alone_still_encrypts() {
+    let options = html2pdf_rs::Options::default().owner_password("ownerOnly");
+    let pdf = html2pdf_rs::render_html_with_options(
+        "<p>SECRETOWNERONLY</p>",
+        std::path::Path::new("."),
+        &options,
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+
+    assert!(raw.contains("/Encrypt "), "owner password did not encrypt");
+    assert!(
+        !raw.contains("SECRETOWNERONLY"),
+        "page text left in plaintext"
+    );
+}
+
+#[test]
+fn encrypted_names_hide_destinations_and_radio_values() {
+    let html = "<p><a id=\"ZQDEST21\">x</a></p><p><a href=\"#ZQDEST21\">go</a></p>\
+                <p><input type=\"radio\" name=\"g\" value=\"ZQRAD22\" checked></p>";
+    let options = html2pdf_rs::Options::default().encrypt_aes("secret");
+    let pdf = html2pdf_rs::render_html_with_options(html, std::path::Path::new("."), &options);
+    let raw = String::from_utf8_lossy(&pdf);
+
+    assert!(
+        !raw.contains("ZQDEST21"),
+        "destination name left in plaintext"
+    );
+    assert!(!raw.contains("ZQRAD22"), "radio value left in plaintext");
+}

@@ -1,3 +1,4 @@
+// Each tests/*.rs file is its own crate and uses only some helpers, so unused ones are expected here.
 #![allow(dead_code)]
 
 pub fn text_matrices(raw: &str) -> Vec<(f32, f32)> {

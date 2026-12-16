@@ -52,7 +52,10 @@ fn value(args: &mut impl Iterator<Item = String>, flag: &str) -> io::Result<Stri
 }
 
 /// The value after `flag`, parsed as a number.
-fn number<T: std::str::FromStr>(args: &mut impl Iterator<Item = String>, flag: &str) -> io::Result<T> {
+fn number<T: std::str::FromStr>(
+    args: &mut impl Iterator<Item = String>,
+    flag: &str,
+) -> io::Result<T> {
     let text = value(args, flag)?;
     text.parse()
         .map_err(|_| invalid(format!("{flag} needs a number, got: {text}")))
@@ -73,12 +76,16 @@ fn parse_args() -> io::Result<(Options, String, String)> {
             "--landscape" => options.landscape(),
             "--paper" => {
                 let name = value(args, "--paper")?;
-                let paper =
-                    Options::paper(&name).ok_or_else(|| invalid(format!("unknown paper: {name}")))?;
+                let paper = Options::paper(&name)
+                    .ok_or_else(|| invalid(format!("unknown paper: {name}")))?;
                 // Only the size changes; options given earlier (and --landscape) stay.
                 let landscape = options.width > options.height;
                 (options.width, options.height) = (paper.width, paper.height);
-                if landscape { options.landscape() } else { options }
+                if landscape {
+                    options.landscape()
+                } else {
+                    options
+                }
             }
             "--margin" => options.margin(number(args, "--margin")?),
             "--font" => options.font(&value(args, "--font")?),
@@ -96,7 +103,12 @@ fn parse_args() -> io::Result<(Options, String, String)> {
             }
             "--encrypt" => options.encrypt(&value(args, "--encrypt")?),
             "--aes-128" => options.aes(),
-            "--rc4" => options.rc4(),
+            "--rc4" => {
+                eprintln!(
+                    "warning: --rc4 is weak 40-bit encryption; the default AES-128 is preferred"
+                );
+                options.rc4()
+            }
             "--owner-password" => options.owner_password(&value(args, "--owner-password")?),
             "--pdf-a" => options.pdf_a(),
             "--pdf-ua" => options.pdf_ua(),
@@ -107,7 +119,9 @@ fn parse_args() -> io::Result<(Options, String, String)> {
             "--no-javascript" => options.no_javascript(),
             "--media-type" => options.media_type(&value(args, "--media-type")?),
             "--font-dir" => options.font_dir(&value(args, "--font-dir")?),
-            "--font-height-ratio" => options.font_height_ratio(number(args, "--font-height-ratio")?),
+            "--font-height-ratio" => {
+                options.font_height_ratio(number(args, "--font-height-ratio")?)
+            }
             "--debug-layout" => options.debug_layout(),
             "--no-font-subsetting" => options.no_font_subsetting(),
             "--encoding" => options.encoding(&value(args, "--encoding")?),

@@ -96,7 +96,10 @@ fn parse_args() -> io::Result<(Options, String, String)> {
             }
             "--encrypt" => options.encrypt(&value(args, "--encrypt")?),
             "--aes-128" => options.aes(),
-            "--rc4" => options.rc4(),
+            "--rc4" => {
+                eprintln!("warning: --rc4 is weak 40-bit encryption; the default AES-128 is preferred");
+                options.rc4()
+            }
             "--owner-password" => options.owner_password(&value(args, "--owner-password")?),
             "--pdf-a" => options.pdf_a(),
             "--pdf-ua" => options.pdf_ua(),

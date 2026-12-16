@@ -424,6 +424,9 @@ pub fn render_html_with_base(html: &str, base: &Path) -> Vec<u8> {
     render_html_with_options(html, base, &Options::default())
 }
 
+// # Panics
+/// With encryption enabled, panics rather than return plaintext if the encrypted output
+/// cannot be built (fail closed).
 pub fn render_html_with_options(html: &str, base: &Path, options: &Options) -> Vec<u8> {
     // Layout recurses per nested element; a large stack keeps deep (capped) HTML from overflowing.
     std::thread::scope(|scope| {

@@ -115,6 +115,9 @@ fn outline_descendant_count(nodes: &[OutlineNode], index: usize) -> usize {
     count
 }
 
+/// # Panics
+/// When encryption is requested and the encrypted output cannot be built, this panics
+/// instead of returning the plaintext PDF (fail closed).
 pub fn write_pdf(document: &Document) -> Vec<u8> {
     let mut pdf = Pdf::new();
     let used_chars = collect_used_chars(document);

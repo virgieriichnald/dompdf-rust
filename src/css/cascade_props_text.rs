@@ -1,6 +1,12 @@
 use super::*;
 
-pub(super) fn apply_text_declaration(style: &mut Style, property: &str, value: &str, parent_size: f32, containing_width: f32) {
+pub(super) fn apply_text_declaration(
+    style: &mut Style,
+    property: &str,
+    value: &str,
+    parent_size: f32,
+    containing_width: f32,
+) {
     match property {
         "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
             let sides = match property {
@@ -82,9 +88,8 @@ pub(super) fn apply_text_declaration(style: &mut Style, property: &str, value: &
         }
         "list-style-type" => {
             let raw = value.trim();
-            style.list_style = css_list_style_type(raw).unwrap_or_else(|| {
-                ListStyle::Custom(raw.trim_matches(['"', '\'']).to_string())
-            });
+            style.list_style = css_list_style_type(raw)
+                .unwrap_or_else(|| ListStyle::Custom(raw.trim_matches(['"', '\'']).to_string()));
         }
         "text-indent" => {
             if let Some(length) =
@@ -158,4 +163,3 @@ pub(super) fn apply_text_declaration(style: &mut Style, property: &str, value: &
         _ => {}
     }
 }
-

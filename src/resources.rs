@@ -56,7 +56,10 @@ fn is_remote(src: &str) -> bool {
 pub(crate) fn remote_host(src: &str) -> Option<String> {
     let rest = src.split_once("://")?.1;
     let authority = rest.split(['/', '?', '#', '\\']).next()?;
-    if authority.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if authority
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
         return None;
     }
     let host = authority

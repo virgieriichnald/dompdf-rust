@@ -136,7 +136,9 @@ impl Document {
         // A fixed element repeats on every page after the one it was laid out on.
         for (origin, overlays) in std::mem::take(&mut collector.fixed_overlays) {
             for index in origin + 1..collector.pages.len() {
-                collector.pages[index].overlays.extend(overlays.iter().cloned());
+                collector.pages[index]
+                    .overlays
+                    .extend(overlays.iter().cloned());
             }
         }
 

@@ -5,13 +5,21 @@ pub(super) fn greek_letter(value: i64, upper: bool) -> String {
     const LOWER: &str = "αβγδεζηθικλμνξοπρστυφχψω";
     const UPPER: &str = "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ";
     let letters = if upper { UPPER } else { LOWER };
-    match usize::try_from(value).ok().and_then(|n| n.checked_sub(1)).and_then(|i| letters.chars().nth(i)) {
+    match usize::try_from(value)
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|i| letters.chars().nth(i))
+    {
         Some(letter) => letter.to_string(),
         None => value.to_string(),
     }
 }
 
-pub(super) fn list_marker(style: &ListStyle, value: i64, styles: &[CounterStyle]) -> Option<String> {
+pub(super) fn list_marker(
+    style: &ListStyle,
+    value: i64,
+    styles: &[CounterStyle],
+) -> Option<String> {
     let marker = match style {
         ListStyle::Disc => "• ".to_string(),
         ListStyle::Circle => "○ ".to_string(),
@@ -101,7 +109,12 @@ pub(super) fn custom_counter_symbol(value: i32, style: &CounterStyle) -> String 
     }
 }
 
-pub(super) fn positional_symbol(value: i32, base: usize, symbols: &[String], bijective: bool) -> String {
+pub(super) fn positional_symbol(
+    value: i32,
+    base: usize,
+    symbols: &[String],
+    bijective: bool,
+) -> String {
     if value <= 0 || base <= 1 {
         return value.to_string();
     }

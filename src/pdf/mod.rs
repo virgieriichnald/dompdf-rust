@@ -32,9 +32,9 @@ mod vector;
 
 use self::build_content::build_content;
 use self::encrypt::encrypts;
-use self::line::{inline_width, struct_role_kind};
 use self::font::{collect_used_chars, hidden_name, write_embedded_font};
 use self::form::{write_form_field, write_link};
+use self::line::{inline_width, struct_role_kind};
 use self::outline::{FontRefs, FormFont, FormRefs, build_outline_nodes, outline_descendant_count};
 use self::postprocess::postprocess_pdf;
 use self::vector::collect_opacities;

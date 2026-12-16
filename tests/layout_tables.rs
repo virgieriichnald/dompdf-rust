@@ -118,7 +118,10 @@ fn repeats_table_header_across_pages() {
         .match_indices("(Header) Tj")
         .map(|(index, _)| text_matrices(&raw[..index]).last().unwrap().1)
         .collect::<Vec<_>>();
-    assert!(header_ys.iter().all(|y| (y - header_ys[0]).abs() < 0.01), "{header_ys:?}");
+    assert!(
+        header_ys.iter().all(|y| (y - header_ys[0]).abs() < 0.01),
+        "{header_ys:?}"
+    );
 }
 
 #[test]
@@ -143,20 +146,32 @@ fn collapsed_table_cells_match_dompdf_positions() {
         ("02/02/2026", 192.87, 757.45),
     ] {
         let (actual_x, actual_y) = at(text);
-        assert!((actual_x - x).abs() < 0.05 && (actual_y - y).abs() < 0.05, "{text}: {actual_x},{actual_y}");
+        assert!(
+            (actual_x - x).abs() < 0.05 && (actual_y - y).abs() < 0.05,
+            "{text}: {actual_x},{actual_y}"
+        );
     }
 }
 
 #[test]
 fn table_honours_left_margin() {
     let plain = html2pdf_rs::render_html("<table><tr><td>X</td></tr></table>");
-    let shifted = html2pdf_rs::render_html(
-        "<table style=\"margin-left:50px\"><tr><td>X</td></tr></table>",
-    );
-    let plain_x = text_matrices(&String::from_utf8_lossy(&plain)).last().unwrap().0;
-    let shifted_x = text_matrices(&String::from_utf8_lossy(&shifted)).last().unwrap().0;
+    let shifted =
+        html2pdf_rs::render_html("<table style=\"margin-left:50px\"><tr><td>X</td></tr></table>");
+    let plain_x = text_matrices(&String::from_utf8_lossy(&plain))
+        .last()
+        .unwrap()
+        .0;
+    let shifted_x = text_matrices(&String::from_utf8_lossy(&shifted))
+        .last()
+        .unwrap()
+        .0;
     // 50px is 37.5pt; the margin must be applied once, not twice.
-    assert!((shifted_x - plain_x - 37.5).abs() < 0.1, "shift was {}", shifted_x - plain_x);
+    assert!(
+        (shifted_x - plain_x - 37.5).abs() < 0.1,
+        "shift was {}",
+        shifted_x - plain_x
+    );
 }
 
 #[test]
@@ -198,9 +213,16 @@ fn rowspan_cell_is_drawn_once_and_centred_like_dompdf() {
     };
 
     assert_eq!(raw.matches("(RA) Tj").count(), 1);
-    for (text, x, y) in [("RA", 39.0, 784.8), ("RB", 214.9, 793.4), ("RD", 385.7, 776.3)] {
+    for (text, x, y) in [
+        ("RA", 39.0, 784.8),
+        ("RB", 214.9, 793.4),
+        ("RD", 385.7, 776.3),
+    ] {
         let (actual_x, actual_y) = at(text);
-        assert!((actual_x - x).abs() < 0.1 && (actual_y - y).abs() < 0.1, "{text}: {actual_x},{actual_y}");
+        assert!(
+            (actual_x - x).abs() < 0.1 && (actual_y - y).abs() < 0.1,
+            "{text}: {actual_x},{actual_y}"
+        );
     }
 }
 

@@ -51,7 +51,11 @@ pub(super) fn border_side_property(property: &str) -> Option<(usize, &'static st
 }
 
 /// Sets the colour of the sides in `sides`. `currentcolor` marks them for resolution.
-pub(super) fn set_edge_colors(border: &mut BorderSpec, sides: [Option<[f32; 3]>; 4], alphas: [f32; 4]) {
+pub(super) fn set_edge_colors(
+    border: &mut BorderSpec,
+    sides: [Option<[f32; 3]>; 4],
+    alphas: [f32; 4],
+) {
     for index in 0..4 {
         let edge = &mut border.edges[index];
         edge.current_color = sides[index].is_none();
@@ -180,7 +184,9 @@ pub(super) fn parse_border(
         }
     }
 
-    let current = input.split_whitespace().any(|token| token.eq_ignore_ascii_case("currentcolor"));
+    let current = input
+        .split_whitespace()
+        .any(|token| token.eq_ignore_ascii_case("currentcolor"));
     let mut edges = [BorderEdge::default(); 4];
     if current {
         for (edge, enabled) in edges.iter_mut().zip(sides) {
@@ -218,7 +224,6 @@ pub(super) fn parse_outline(
 
 /// A `border-width` token in pixels-or-points, resolved against the element's font.
 pub(super) fn border_width_value(token: &str, style: &Style, containing_width: f32) -> Option<f32> {
-    parse_length(token).map(|length| {
-        length.resolve_with_size(style.font_size, containing_width, style.px_scale)
-    })
+    parse_length(token)
+        .map(|length| length.resolve_with_size(style.font_size, containing_width, style.px_scale))
 }

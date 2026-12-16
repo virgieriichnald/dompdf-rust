@@ -137,9 +137,23 @@ pub(super) fn rounded_rect_path(
     content
         .move_to(x + tl, top)
         .line_to(x + width - tr, top)
-        .cubic_to(x + width - tr + ktr, top, x + width, top - tr + ktr, x + width, top - tr)
+        .cubic_to(
+            x + width - tr + ktr,
+            top,
+            x + width,
+            top - tr + ktr,
+            x + width,
+            top - tr,
+        )
         .line_to(x + width, y + br)
-        .cubic_to(x + width, y + br - kbr, x + width - br + kbr, y, x + width - br, y)
+        .cubic_to(
+            x + width,
+            y + br - kbr,
+            x + width - br + kbr,
+            y,
+            x + width - br,
+            y,
+        )
         .line_to(x + bl, y)
         .cubic_to(x + bl - kbl, y, x, y + bl - kbl, x, y + bl)
         .line_to(x, top - tl)

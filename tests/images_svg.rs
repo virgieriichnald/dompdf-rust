@@ -1,5 +1,5 @@
 mod common;
-use common::{pdf_rects};
+use common::pdf_rects;
 
 #[test]
 fn embeds_data_uri_image() {

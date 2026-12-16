@@ -185,4 +185,3 @@ pub(super) fn align_name(align: TextAlign) -> &'static str {
         TextAlign::Justify => "justify",
     }
 }
-

@@ -69,7 +69,8 @@ fn writes_pdf_a_output_intent_and_metadata() {
 #[test]
 fn encryption_defaults_to_aes_and_rc4_is_opt_in() {
     let render = |options: html2pdf_rs::Options| {
-        let pdf = html2pdf_rs::render_html_with_options("<p>x</p>", std::path::Path::new("."), &options);
+        let pdf =
+            html2pdf_rs::render_html_with_options("<p>x</p>", std::path::Path::new("."), &options);
         String::from_utf8_lossy(&pdf).into_owned()
     };
 

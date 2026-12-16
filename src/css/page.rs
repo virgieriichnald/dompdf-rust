@@ -8,7 +8,12 @@ enum PageTarget {
     Named(String),
 }
 
-pub(super) fn collect_page_rules(input: &str, media: &MediaContext, scale: f32, rules: &mut PageRules) {
+pub(super) fn collect_page_rules(
+    input: &str,
+    media: &MediaContext,
+    scale: f32,
+    rules: &mut PageRules,
+) {
     let clean = strip_comments(input);
     let mut rest = clean.as_str();
 

@@ -98,7 +98,9 @@ pub(super) fn layout_table<'a>(
 
             let column = cursors[row_index];
             // HTML caps colspan at 1000.
-            let colspan = parse_positive_attr(cell.attr("colspan")).unwrap_or(1).min(1000);
+            let colspan = parse_positive_attr(cell.attr("colspan"))
+                .unwrap_or(1)
+                .min(1000);
             let rowspan = parse_positive_attr(cell.attr("rowspan")).unwrap_or(1);
             let item = TableCell {
                 element: cell,
@@ -161,7 +163,12 @@ pub(super) fn layout_table<'a>(
                 })
                 .unwrap_or_else(|| collector.text_width(text.trim(), &cell_style));
             // Collapsed borders are shared, so each cell owns half of its left and right edge.
-            let border_share = if spacing == 0.0 && style.border_collapse == BorderCollapse::Collapse { 0.5 } else { 1.0 };
+            let border_share =
+                if spacing == 0.0 && style.border_collapse == BorderCollapse::Collapse {
+                    0.5
+                } else {
+                    1.0
+                };
             if let (Some(border), 0.5) = (&cell_style.border, border_share) {
                 if column_index == 0 {
                     collapsed_outer[0] = collapsed_outer[0].max(border.side_width(3) / 2.0);
@@ -170,8 +177,13 @@ pub(super) fn layout_table<'a>(
                     collapsed_outer[1] = collapsed_outer[1].max(border.side_width(1) / 2.0);
                 }
             }
-            let padding = cell_style.padding_left_pt() + cell_style.padding_right_pt()
-                + border_share * cell_style.border.as_ref().map_or(0.0, |b| b.side_width(1) + b.side_width(3));
+            let padding = cell_style.padding_left_pt()
+                + cell_style.padding_right_pt()
+                + border_share
+                    * cell_style
+                        .border
+                        .as_ref()
+                        .map_or(0.0, |b| b.side_width(1) + b.side_width(3));
             let needed = natural + padding;
             if cell.colspan == 1 {
                 let longest_word = text
@@ -289,7 +301,7 @@ pub(super) fn layout_table<'a>(
         collector.check_forced_page_break("tr", row_before);
         collector
             .break_stack
-            .push(BlockBreakState::from_style(&row_style, row_before));
+            .push(BlockBreakState::from_style(row_style, row_before));
         let mut prepared = PreparedRow {
             height: 0.0,
             cells: Vec::new(),
@@ -326,10 +338,13 @@ pub(super) fn layout_table<'a>(
             let cell_width = cell_span_width(&column_widths, spacing, column_index, cell.colspan);
             // A collapsed cell's content box loses half of its left and right borders.
             let collapsed_sides = match (&cell_style.border, style.border_collapse) {
-                (Some(border), BorderCollapse::Collapse) => (border.side_width(1) + border.side_width(3)) / 2.0,
+                (Some(border), BorderCollapse::Collapse) => {
+                    (border.side_width(1) + border.side_width(3)) / 2.0
+                }
                 _ => 0.0,
             };
-            let content_width = (cell_width - padding_left - padding_right - collapsed_sides).max(1.0);
+            let content_width =
+                (cell_width - padding_left - padding_right - collapsed_sides).max(1.0);
 
             let saved_max = collector.max_width;
             let saved_page_height = collector.page_height;
@@ -404,8 +419,11 @@ pub(super) fn layout_table<'a>(
                 .map(|line| line.space_before + line.height + line.space_after)
                 .sum::<f32>();
             // dompdf places collapsed cell text one top border below the row top, and that border adds to the row height.
-            let (collapsed_top, collapsed_left) = match (&cell_style.border, style.border_collapse) {
-                (Some(border), BorderCollapse::Collapse) => (border.side_width(0), border.side_width(3)),
+            let (collapsed_top, collapsed_left) = match (&cell_style.border, style.border_collapse)
+            {
+                (Some(border), BorderCollapse::Collapse) => {
+                    (border.side_width(0), border.side_width(3))
+                }
                 _ => (0.0, 0.0),
             };
             let prepared_cell = PreparedCell {

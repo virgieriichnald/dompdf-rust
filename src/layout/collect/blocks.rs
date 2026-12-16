@@ -91,15 +91,16 @@ impl Collector {
         self.block.px_scale = style.px_scale;
         self.block.inset_left = border_left + padding_left;
         self.block.box_left = self.offset_x;
-        self.block.box_top = self.cursor + self.offset_y + self.pending_before
-            - border_top
-            - padding_top;
+        self.block.box_top =
+            self.cursor + self.offset_y + self.pending_before - border_top - padding_top;
         self.block.saved_align = self.align;
         self.block.saved_max_width = self.max_width;
         let horizontal_extra = border_left + border_right + padding_left + padding_right;
         self.max_width = match style.width_pt() {
             Some(width) => width,
-            None => (self.max_width - style.margin_left_pt() - style.margin_right_pt()
+            None => (self.max_width
+                - style.margin_left_pt()
+                - style.margin_right_pt()
                 - horizontal_extra)
                 .max(1.0),
         };
@@ -203,7 +204,11 @@ impl Collector {
         let (start_page, start_line) = self.block.start;
         let mut bordered: Vec<(usize, usize)> = Vec::new();
         for (page_index, page) in self.pages.iter().enumerate().skip(start_page) {
-            let skip = if page_index == start_page { start_line } else { 0 };
+            let skip = if page_index == start_page {
+                start_line
+            } else {
+                0
+            };
             for (line_index, line) in page.lines.iter().enumerate().skip(skip) {
                 if line.border == Some(border) {
                     bordered.push((page_index, line_index));
@@ -252,7 +257,8 @@ impl Collector {
         let px_scale = self.block.px_scale;
         let mut prefix = Vec::new();
         if has_transform {
-            let matrix = transform_matrix(&self.block.transform, width, height, font_size, px_scale);
+            let matrix =
+                transform_matrix(&self.block.transform, width, height, font_size, px_scale);
             let origin = self.block.transform_origin;
             let origin_x = origin[0].resolve_with_size(font_size, width, px_scale);
             let origin_y = origin[1].resolve_with_size(font_size, height, px_scale);

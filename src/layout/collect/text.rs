@@ -280,7 +280,12 @@ impl Collector {
         }
     }
 
-    pub(in crate::layout) fn push_wrapped_word(&mut self, word: &str, style: &Style, line_height: f32) {
+    pub(in crate::layout) fn push_wrapped_word(
+        &mut self,
+        word: &str,
+        style: &Style,
+        line_height: f32,
+    ) {
         let mut chunk = String::new();
         for ch in word.chars() {
             chunk.push(ch);

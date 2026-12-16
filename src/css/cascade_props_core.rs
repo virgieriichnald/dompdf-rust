@@ -1,6 +1,14 @@
 use super::*;
 
-pub(super) fn apply_core_declaration(style: &mut Style, property: &str, value: &str, parent_size: f32, containing_width: f32, containing_height: f32, line_height_value: &mut Option<String>) {
+pub(super) fn apply_core_declaration(
+    style: &mut Style,
+    property: &str,
+    value: &str,
+    parent_size: f32,
+    containing_width: f32,
+    containing_height: f32,
+    line_height_value: &mut Option<String>,
+) {
     match property {
         "color" => {
             if let Some(color) = parse_color(value) {
@@ -52,12 +60,9 @@ pub(super) fn apply_core_declaration(style: &mut Style, property: &str, value: &
                 parse_length_resolved(value, parent_size, containing_height, style.px_scale);
         }
         "margin" => {
-            if let Some([top, right, bottom, left]) = parse_box_shorthand_resolved(
-                value,
-                parent_size,
-                containing_width,
-                style.px_scale,
-            ) {
+            if let Some([top, right, bottom, left]) =
+                parse_box_shorthand_resolved(value, parent_size, containing_width, style.px_scale)
+            {
                 style.margin_top = top;
                 style.margin_right = right;
                 style.margin_bottom = bottom;
@@ -194,4 +199,3 @@ pub(super) fn apply_core_declaration(style: &mut Style, property: &str, value: &
         _ => {}
     }
 }
-

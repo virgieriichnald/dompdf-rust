@@ -1,6 +1,6 @@
-use super::*;
 use super::font::{encode_font_text, hidden_name};
 use super::outline::{FormFont, FormRefs};
+use super::*;
 
 pub(super) fn write_form_field(
     pdf: &mut Pdf,

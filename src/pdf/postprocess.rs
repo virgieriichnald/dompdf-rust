@@ -1,6 +1,9 @@
-use super::*;
-use super::encrypt::{build_encryption, encrypt_object, encrypts, hex_string, md5, refuse_plaintext, refuse_plaintext_panic};
+use super::encrypt::{
+    build_encryption, encrypt_object, encrypts, hex_string, md5, refuse_plaintext,
+    refuse_plaintext_panic,
+};
 use super::meta::{build_srgb_icc, build_xmp, pdf_escape};
+use super::*;
 
 #[derive(Clone)]
 struct PdfObject {
@@ -264,7 +267,11 @@ fn is_token_boundary(byte: u8) -> bool {
 
 // First top-level keyword (outside strings and hex strings) at or after `start`:
 // its index and its position in `kws`. Names such as /stream are not matched.
-pub(super) fn next_top_keyword(bytes: &[u8], start: usize, kws: &[&[u8]]) -> Option<(usize, usize)> {
+pub(super) fn next_top_keyword(
+    bytes: &[u8],
+    start: usize,
+    kws: &[&[u8]],
+) -> Option<(usize, usize)> {
     let mut i = start;
     while i < bytes.len() {
         match bytes[i] {
@@ -322,7 +329,11 @@ fn skip_literal_string(bytes: &[u8], start: usize) -> Option<usize> {
 
 // Data range of the stream whose `stream` keyword is at `keyword`, and the index after its
 // `endstream`. The length comes from /Length, so content such as 'endstream' cannot end it.
-pub(super) fn stream_layout(bytes: &[u8], dict_start: usize, keyword: usize) -> Option<(usize, usize, usize)> {
+pub(super) fn stream_layout(
+    bytes: &[u8],
+    dict_start: usize,
+    keyword: usize,
+) -> Option<(usize, usize, usize)> {
     let (length_pos, _) = next_top_keyword(&bytes[..keyword], dict_start, &[b"/Length"])?;
     let mut p = length_pos + b"/Length".len();
     while p < keyword && bytes[p].is_ascii_whitespace() {

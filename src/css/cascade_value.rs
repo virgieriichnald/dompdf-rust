@@ -37,7 +37,11 @@ pub(super) fn resolve_value(
     output
 }
 
-pub(super) fn push_declaration(declarations: &mut Vec<Declaration>, property: &str, value: impl Into<String>) {
+pub(super) fn push_declaration(
+    declarations: &mut Vec<Declaration>,
+    property: &str,
+    value: impl Into<String>,
+) {
     declarations.push(Declaration {
         property: property.to_string(),
         value: value.into(),
@@ -45,7 +49,11 @@ pub(super) fn push_declaration(declarations: &mut Vec<Declaration>, property: &s
     });
 }
 
-pub(super) fn apply_font_shorthand(style: &mut Style, value: &str, parent_size: f32) -> Option<String> {
+pub(super) fn apply_font_shorthand(
+    style: &mut Style,
+    value: &str,
+    parent_size: f32,
+) -> Option<String> {
     let tokens = split_css_tokens(value);
     let mut bold = false;
     let mut italic = false;
@@ -122,8 +130,23 @@ pub(super) fn apply_style_declarations(
 
     for declaration in declarations {
         let (property, value) = (declaration.property.as_str(), declaration.value.as_str());
-        apply_core_declaration(style, property, value, parent_size, containing_width, containing_height, &mut line_height_value);
-        apply_paint_declaration(style, property, value, parent_size, containing_width, containing_height);
+        apply_core_declaration(
+            style,
+            property,
+            value,
+            parent_size,
+            containing_width,
+            containing_height,
+            &mut line_height_value,
+        );
+        apply_paint_declaration(
+            style,
+            property,
+            value,
+            parent_size,
+            containing_width,
+            containing_height,
+        );
         apply_box_declaration(style, property, value, parent_size, containing_width);
         apply_text_declaration(style, property, value, parent_size, containing_width);
     }
@@ -134,4 +157,3 @@ pub(super) fn apply_style_declarations(
         style.line_height = height;
     }
 }
-

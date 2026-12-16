@@ -82,7 +82,11 @@ pub(super) fn prepare_cell_style(
     cell_style
 }
 
-pub(super) fn emit_table_caption(caption: &ElementRef<'_>, style: &Style, collector: &mut Collector) {
+pub(super) fn emit_table_caption(
+    caption: &ElementRef<'_>,
+    style: &Style,
+    collector: &mut Collector,
+) {
     if style.display == Display::None {
         return;
     }
@@ -136,7 +140,8 @@ pub(super) fn emit_prepared_row(
             .map(|line| line.space_before + line.height + line.space_after)
             .sum::<f32>();
         let free =
-            (row.height - content_height - padding_top - padding_bottom - cell.collapsed_top).max(0.0);
+            (row.height - content_height - padding_top - padding_bottom - cell.collapsed_top)
+                .max(0.0);
         let content_offset = match cell.style.vertical_align {
             VerticalAlign::Top => 0.0,
             VerticalAlign::Middle => free * 0.5,
@@ -201,7 +206,11 @@ pub(super) fn emit_prepared_row(
 }
 
 /// Width of a `<col>` or `<colgroup>` from CSS or its `width` attribute, if any.
-pub(super) fn column_element_width(element: &ElementRef, style: &Style, rules: &[Rule]) -> Option<f32> {
+pub(super) fn column_element_width(
+    element: &ElementRef,
+    style: &Style,
+    rules: &[Rule],
+) -> Option<f32> {
     let element_style = style_for(element, style, rules);
     element_style.width_pt().or_else(|| {
         element
@@ -212,7 +221,11 @@ pub(super) fn column_element_width(element: &ElementRef, style: &Style, rules: &
 
 /// One entry per table column from `<col>` and `<colgroup>`. A `span` repeats the
 /// width for each column it covers. `None` means the column has no `<col>` width.
-pub(super) fn column_specifications(table: &ElementRef, style: &Style, rules: &[Rule]) -> Vec<Option<f32>> {
+pub(super) fn column_specifications(
+    table: &ElementRef,
+    style: &Style,
+    rules: &[Rule],
+) -> Vec<Option<f32>> {
     let mut specs = Vec::new();
     for child in table.children().filter_map(ElementRef::wrap) {
         match child.value().name() {

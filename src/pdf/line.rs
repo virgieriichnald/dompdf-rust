@@ -74,10 +74,7 @@ pub(super) fn apply_line_effects(content: &mut Content, line: &Line, geometry: &
             } => {
                 let x = origin_x + left;
                 let y = origin_y - top - height;
-                content
-                    .rect(x, y, width, height)
-                    .clip_nonzero()
-                    .end_path();
+                content.rect(x, y, width, height).clip_nonzero().end_path();
             }
         }
     }

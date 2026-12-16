@@ -119,16 +119,11 @@ pub(super) fn layout_overlay<'a>(
         .map(|line| line.space_before + line.height + line.space_after)
         .sum::<f32>();
     let available_width = (saved_max - margin_left - margin_right).max(1.0);
-    let border_extra = |border: BorderSpec| {
-        (border.side_width(3))
-            + (border.side_width(1))
-    };
+    let border_extra = |border: BorderSpec| (border.side_width(3)) + (border.side_width(1));
     let border_width = style.border.map(border_extra).unwrap_or(0.0);
     let border_height = style
         .border
-        .map(|border| {
-            border.side_width(0) + border.side_width(2)
-        })
+        .map(|border| border.side_width(0) + border.side_width(2))
         .unwrap_or(0.0);
     let box_width = style
         .width_pt()

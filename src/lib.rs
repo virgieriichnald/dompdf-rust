@@ -10,11 +10,11 @@ mod resources;
 #[cfg(test)]
 mod tests;
 
-pub use encoding::decode_html_bytes;
 pub(crate) use encoding::CP1252_HIGH;
+pub use encoding::decode_html_bytes;
 pub use options::{Options, PageTextLocation};
-pub use resources::{ResourcePolicy, read_bytes, read_text, resource_base};
 pub(crate) use resources::is_prefixed_path;
+pub use resources::{ResourcePolicy, read_bytes, read_text, resource_base};
 
 pub fn render_html(html: &str) -> Vec<u8> {
     render_html_with_base(html, Path::new("."))

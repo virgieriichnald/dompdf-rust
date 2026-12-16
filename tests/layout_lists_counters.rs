@@ -159,9 +159,8 @@ fn greek_markers_use_greek_letters() {
 
 #[test]
 fn no_open_quote_emits_nothing() {
-    let pdf = html2pdf_rs::render_html(
-        "<style>p::before{content:no-open-quote \"A\"}</style><p>B</p>",
-    );
+    let pdf =
+        html2pdf_rs::render_html("<style>p::before{content:no-open-quote \"A\"}</style><p>B</p>");
     let raw = String::from_utf8_lossy(&pdf);
     assert!(raw.contains("(A) Tj"));
     assert!(!raw.contains("no-open"));
@@ -169,9 +168,8 @@ fn no_open_quote_emits_nothing() {
 
 #[test]
 fn no_close_quote_emits_nothing() {
-    let pdf = html2pdf_rs::render_html(
-        "<style>p::after{content:\"A\" no-close-quote}</style><p>B</p>",
-    );
+    let pdf =
+        html2pdf_rs::render_html("<style>p::after{content:\"A\" no-close-quote}</style><p>B</p>");
     let raw = String::from_utf8_lossy(&pdf);
     assert!(raw.contains("(A) Tj"));
     assert!(!raw.contains("no-close"));

@@ -99,7 +99,7 @@ fn renders_text_decorations() {
 #[test]
 fn vertical_align_sub_and_super_shift_baseline() {
     use html2pdf_rs::css::{Style, VerticalAlign, style_for};
-    use scraper::{Html};
+    use scraper::Html;
 
     let document = Html::parse_fragment(
         "<span style=\"vertical-align:sub\">a</span><span style=\"vertical-align:super\">b</span>",
@@ -118,9 +118,7 @@ fn vertical_align_sub_and_super_shift_baseline() {
 
 #[test]
 fn soft_hyphen_breaks_long_word_with_hyphen() {
-    let pdf = html2pdf_rs::render_html(
-        "<div style=\"width:30px\">super&shy;kalifragilistik</div>",
-    );
+    let pdf = html2pdf_rs::render_html("<div style=\"width:30px\">super&shy;kalifragilistik</div>");
     let raw = String::from_utf8_lossy(&pdf);
     assert!(!raw.contains("(superkalifragilistik)"));
     assert!(raw.contains("(super-)"));
@@ -129,9 +127,7 @@ fn soft_hyphen_breaks_long_word_with_hyphen() {
 
 #[test]
 fn small_caps_uppercases_lowercase_letters() {
-    let pdf = html2pdf_rs::render_html(
-        "<p style=\"font-variant:small-caps\">hello</p>",
-    );
+    let pdf = html2pdf_rs::render_html("<p style=\"font-variant:small-caps\">hello</p>");
     let raw = String::from_utf8_lossy(&pdf);
     assert!(!raw.contains("(hello)"));
     assert!(raw.contains("(ELLO)") || raw.contains("(HELLO)"));
@@ -156,9 +152,18 @@ fn pre_wrap_keeps_spaces() {
 fn superscript_grows_its_line() {
     let plain = html2pdf_rs::render_html("<p>x</p><p>z</p>");
     let raised = html2pdf_rs::render_html("<p>x<sup>y</sup></p><p>z</p>");
-    let plain_y = text_matrices(&String::from_utf8_lossy(&plain)).last().unwrap().1;
-    let raised_y = text_matrices(&String::from_utf8_lossy(&raised)).last().unwrap().1;
-    assert!(raised_y < plain_y - 1.0, "plain {plain_y}, raised {raised_y}");
+    let plain_y = text_matrices(&String::from_utf8_lossy(&plain))
+        .last()
+        .unwrap()
+        .1;
+    let raised_y = text_matrices(&String::from_utf8_lossy(&raised))
+        .last()
+        .unwrap()
+        .1;
+    assert!(
+        raised_y < plain_y - 1.0,
+        "plain {plain_y}, raised {raised_y}"
+    );
 }
 
 #[test]

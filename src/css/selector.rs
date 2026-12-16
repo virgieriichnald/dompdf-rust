@@ -39,25 +39,6 @@ pub(super) fn split_pseudo_element(selector: &str) -> (&str, PseudoElement) {
     (selector, PseudoElement::None)
 }
 
-#[cfg(test)]
-mod subject_tag_tests {
-    use super::subject_tag;
-
-    #[test]
-    fn finds_the_tag_of_the_last_compound_only() {
-        assert_eq!(subject_tag("td").as_deref(), Some("td"));
-        assert_eq!(subject_tag("table > TR").as_deref(), Some("tr"));
-        assert_eq!(subject_tag("ul li.item:first-child").as_deref(), Some("li"));
-        assert_eq!(subject_tag("div+p").as_deref(), Some("p"));
-        assert_eq!(subject_tag("h1 ~ h2-x").as_deref(), Some("h2-x"));
-        assert_eq!(subject_tag("a[title='x > y']").as_deref(), Some("a"));
-        assert_eq!(subject_tag("p:not(div span)").as_deref(), Some("p"));
-        for none in ["*", ".a", "#id", "div .a", "[href]", ":root", "svg|rect", "div *", "a\\:b"] {
-            assert_eq!(subject_tag(none), None, "{none}");
-        }
-    }
-}
-
 pub(super) fn media_matches(query: &str, context: &MediaContext) -> bool {
     let query = query.trim();
     if query.is_empty() {
@@ -206,4 +187,25 @@ pub(super) fn specificity(selector: &str) -> u32 {
     }
 
     ids * 100 + classes * 10 + tags
+}
+
+#[cfg(test)]
+mod subject_tag_tests {
+    use super::subject_tag;
+
+    #[test]
+    fn finds_the_tag_of_the_last_compound_only() {
+        assert_eq!(subject_tag("td").as_deref(), Some("td"));
+        assert_eq!(subject_tag("table > TR").as_deref(), Some("tr"));
+        assert_eq!(subject_tag("ul li.item:first-child").as_deref(), Some("li"));
+        assert_eq!(subject_tag("div+p").as_deref(), Some("p"));
+        assert_eq!(subject_tag("h1 ~ h2-x").as_deref(), Some("h2-x"));
+        assert_eq!(subject_tag("a[title='x > y']").as_deref(), Some("a"));
+        assert_eq!(subject_tag("p:not(div span)").as_deref(), Some("p"));
+        for none in [
+            "*", ".a", "#id", "div .a", "[href]", ":root", "svg|rect", "div *", "a\\:b",
+        ] {
+            assert_eq!(subject_tag(none), None, "{none}");
+        }
+    }
 }

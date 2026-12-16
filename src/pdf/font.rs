@@ -1,6 +1,6 @@
-use super::*;
 use super::encrypt::{hex_string, md5};
 use super::outline::FontRefs;
+use super::*;
 
 pub(super) fn write_embedded_font(
     pdf: &mut Pdf,

@@ -13,9 +13,8 @@ use crate::css::{
     CounterSystem, Display, EmptyCells, Float, FontFace, Length, ListStyle, MediaContext,
     OutlineSpec, PageBreak, PageRules, Position, PseudoElement, Rule, Style, TableLayout,
     TextAlign, TextTransform, TransformOp, VerticalAlign, WhiteSpace, WordBreak,
-    parse_counter_styles,
-    parse_font_faces, parse_length, parse_page_rules, parse_styles, pseudo_style_for, px_scale,
-    style_for,
+    parse_counter_styles, parse_font_faces, parse_length, parse_page_rules, parse_styles,
+    pseudo_style_for, px_scale, style_for,
 };
 use crate::{Options, PageTextLocation, ResourcePolicy, read_bytes};
 
@@ -38,14 +37,14 @@ mod woff2_sfnt;
 
 pub use document::*;
 pub use font::*;
-pub use helpers::measure;
-pub use types::*;
 use form::*;
+pub use helpers::measure;
 use helpers::*;
 use svg::*;
 use table::*;
 use table_cells::*;
 use table_float::*;
+pub use types::*;
 use walk::*;
 use walk_content::*;
 use walk_counters::*;

@@ -138,4 +138,3 @@ pub fn parse_declarations_detailed(input: &str) -> Vec<Declaration> {
         })
         .collect()
 }
-

@@ -1,6 +1,13 @@
 use super::*;
 
-pub(super) fn apply_paint_declaration(style: &mut Style, property: &str, value: &str, parent_size: f32, containing_width: f32, containing_height: f32) {
+pub(super) fn apply_paint_declaration(
+    style: &mut Style,
+    property: &str,
+    value: &str,
+    parent_size: f32,
+    containing_width: f32,
+    containing_height: f32,
+) {
     match property {
         "counter-reset" => style.counter_reset = parse_counters(value, 0),
         "counter-set" => style.counter_set = parse_counters(value, 0),
@@ -169,8 +176,7 @@ pub(super) fn apply_paint_declaration(style: &mut Style, property: &str, value: 
             };
         }
         "vertical-align" => {
-            style.vertical_align =
-                parse_vertical_align(value).unwrap_or(VerticalAlign::Baseline);
+            style.vertical_align = parse_vertical_align(value).unwrap_or(VerticalAlign::Baseline);
         }
         "visibility" => match value.trim().to_ascii_lowercase().as_str() {
             "hidden" | "collapse" => style.visibility_hidden = true,
@@ -200,4 +206,3 @@ pub(super) fn apply_paint_declaration(style: &mut Style, property: &str, value: 
         _ => {}
     }
 }
-

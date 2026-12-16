@@ -14,7 +14,11 @@ pub(super) fn parse_angle(input: &str) -> Option<f32> {
         // Unitless angles are not valid CSS except zero; treat them as degrees.
         (text.as_str(), std::f32::consts::PI / 180.0)
     };
-    number.trim().parse::<f32>().ok().map(|value| value * factor)
+    number
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .map(|value| value * factor)
 }
 
 pub(super) fn parse_transform_function(name: &str, args: &[&str]) -> Option<TransformOp> {
@@ -39,14 +43,8 @@ pub(super) fn parse_transform_function(name: &str, args: &[&str]) -> Option<Tran
             };
             Some(TransformOp::Translate(x, y))
         }
-        "translatex" => Some(TransformOp::Translate(
-            parse_length(args.first()?)?,
-            zero,
-        )),
-        "translatey" => Some(TransformOp::Translate(
-            zero,
-            parse_length(args.first()?)?,
-        )),
+        "translatex" => Some(TransformOp::Translate(parse_length(args.first()?)?, zero)),
+        "translatey" => Some(TransformOp::Translate(zero, parse_length(args.first()?)?)),
         "scale" => {
             let x = number(0)?;
             let y = if args.len() > 1 { number(1)? } else { x };

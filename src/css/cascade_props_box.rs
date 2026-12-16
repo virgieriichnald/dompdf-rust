@@ -1,6 +1,12 @@
 use super::*;
 
-pub(super) fn apply_box_declaration(style: &mut Style, property: &str, value: &str, parent_size: f32, containing_width: f32) {
+pub(super) fn apply_box_declaration(
+    style: &mut Style,
+    property: &str,
+    value: &str,
+    parent_size: f32,
+    containing_width: f32,
+) {
     match property {
         "background" => {
             if parse_color(value).is_none() {
@@ -50,12 +56,9 @@ pub(super) fn apply_box_declaration(style: &mut Style, property: &str, value: &s
             }
         }
         "padding" => {
-            if let Some([top, right, bottom, left]) = parse_box_shorthand_resolved(
-                value,
-                parent_size,
-                containing_width,
-                style.px_scale,
-            ) {
+            if let Some([top, right, bottom, left]) =
+                parse_box_shorthand_resolved(value, parent_size, containing_width, style.px_scale)
+            {
                 style.padding_top = top;
                 style.padding_right = right;
                 style.padding_bottom = bottom;
@@ -132,7 +135,10 @@ pub(super) fn apply_box_declaration(style: &mut Style, property: &str, value: &s
             } else if let Some(mut parsed) =
                 parse_outline(value, style.font_size, containing_width, style.px_scale)
             {
-                if value.split_whitespace().any(|token| token.eq_ignore_ascii_case("currentcolor")) {
+                if value
+                    .split_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case("currentcolor"))
+                {
                     parsed.color = style.color;
                 }
                 style.outline = Some(parsed);
@@ -246,4 +252,3 @@ pub(super) fn apply_box_declaration(style: &mut Style, property: &str, value: &s
         _ => {}
     }
 }
-

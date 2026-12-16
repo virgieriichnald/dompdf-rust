@@ -2,16 +2,20 @@ use super::*;
 
 pub(super) const AFM_HELVETICA_REGULAR: &str = include_str!("../../assets/fonts/Helvetica.afm");
 pub(super) const AFM_HELVETICA_BOLD: &str = include_str!("../../assets/fonts/Helvetica-Bold.afm");
-pub(super) const AFM_HELVETICA_OBLIQUE: &str = include_str!("../../assets/fonts/Helvetica-Oblique.afm");
-pub(super) const AFM_HELVETICA_BOLD_OBLIQUE: &str = include_str!("../../assets/fonts/Helvetica-BoldOblique.afm");
+pub(super) const AFM_HELVETICA_OBLIQUE: &str =
+    include_str!("../../assets/fonts/Helvetica-Oblique.afm");
+pub(super) const AFM_HELVETICA_BOLD_OBLIQUE: &str =
+    include_str!("../../assets/fonts/Helvetica-BoldOblique.afm");
 pub(super) const AFM_TIMES_REGULAR: &str = include_str!("../../assets/fonts/Times-Roman.afm");
 pub(super) const AFM_TIMES_BOLD: &str = include_str!("../../assets/fonts/Times-Bold.afm");
 pub(super) const AFM_TIMES_OBLIQUE: &str = include_str!("../../assets/fonts/Times-Italic.afm");
-pub(super) const AFM_TIMES_BOLD_OBLIQUE: &str = include_str!("../../assets/fonts/Times-BoldItalic.afm");
+pub(super) const AFM_TIMES_BOLD_OBLIQUE: &str =
+    include_str!("../../assets/fonts/Times-BoldItalic.afm");
 pub(super) const AFM_COURIER_REGULAR: &str = include_str!("../../assets/fonts/Courier.afm");
 pub(super) const AFM_COURIER_BOLD: &str = include_str!("../../assets/fonts/Courier-Bold.afm");
 pub(super) const AFM_COURIER_OBLIQUE: &str = include_str!("../../assets/fonts/Courier-Oblique.afm");
-pub(super) const AFM_COURIER_BOLD_OBLIQUE: &str = include_str!("../../assets/fonts/Courier-BoldOblique.afm");
+pub(super) const AFM_COURIER_BOLD_OBLIQUE: &str =
+    include_str!("../../assets/fonts/Courier-BoldOblique.afm");
 pub(super) const AFM_SYMBOL: &str = include_str!("../../assets/fonts/Symbol.afm");
 pub(super) const AFM_ZAPF_DINGBATS: &str = include_str!("../../assets/fonts/ZapfDingbats.afm");
 
@@ -334,14 +338,21 @@ pub(super) fn dingbat_code(ch: char) -> Option<u8> {
 
 pub(super) const PDFA_FONT_BYTES: &[u8] = include_bytes!("../../assets/fonts/DejaVuSans.ttf");
 pub(super) const DEJAVU_SANS_BOLD: &[u8] = include_bytes!("../../assets/fonts/DejaVuSans-Bold.ttf");
-pub(super) const DEJAVU_SANS_OBLIQUE: &[u8] = include_bytes!("../../assets/fonts/DejaVuSans-Oblique.ttf");
-pub(super) const DEJAVU_SANS_BOLD_OBLIQUE: &[u8] = include_bytes!("../../assets/fonts/DejaVuSans-BoldOblique.ttf");
+pub(super) const DEJAVU_SANS_OBLIQUE: &[u8] =
+    include_bytes!("../../assets/fonts/DejaVuSans-Oblique.ttf");
+pub(super) const DEJAVU_SANS_BOLD_OBLIQUE: &[u8] =
+    include_bytes!("../../assets/fonts/DejaVuSans-BoldOblique.ttf");
 
 pub(crate) fn load_pdf_a_font(bold: bool, italic: bool) -> Option<EmbeddedFont> {
     load_font("DejaVuSans", PDFA_FONT_BYTES, bold, italic)
 }
 
-pub(super) fn load_font(family: &str, bytes: &[u8], bold: bool, italic: bool) -> Option<EmbeddedFont> {
+pub(super) fn load_font(
+    family: &str,
+    bytes: &[u8],
+    bold: bool,
+    italic: bool,
+) -> Option<EmbeddedFont> {
     let font_bytes = decode_font_bytes(bytes)?;
     let face = Face::parse(&font_bytes, 0).ok()?;
     let units_per_em = face.units_per_em();

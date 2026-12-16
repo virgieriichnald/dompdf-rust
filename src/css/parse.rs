@@ -1,7 +1,7 @@
 use super::*;
+use crate::{ResourcePolicy, read_text, resource_base};
 use scraper::Selector;
 use std::path::{Path, PathBuf};
-use crate::{ResourcePolicy, read_text, resource_base};
 
 const UA_CSS: &str = include_str!("../../assets/res/html.css");
 

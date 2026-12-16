@@ -166,9 +166,8 @@ fn absolute_overlay_uses_full_available_width() {
 
 #[test]
 fn visibility_hidden_hides_text_but_keeps_space() {
-    let pdf = html2pdf_rs::render_html(
-        "<p><span style=\"visibility:hidden\">Ghost</span> Shown</p>",
-    );
+    let pdf =
+        html2pdf_rs::render_html("<p><span style=\"visibility:hidden\">Ghost</span> Shown</p>");
     let raw = String::from_utf8_lossy(&pdf);
     assert!(!raw.contains("(Ghost)"));
     assert!(raw.contains("(Shown)"));
@@ -206,8 +205,14 @@ fn inset_shorthand_sets_all_offsets() {
     let style = style_for(&element, &Style::default(), &[]);
     assert!(style.offset_top.is_some() && style.offset_bottom.is_some());
     assert!(style.offset_left.is_some() && style.offset_right.is_some());
-    assert_eq!(format!("{:?}", style.offset_top), format!("{:?}", style.offset_bottom));
-    assert_eq!(format!("{:?}", style.offset_left), format!("{:?}", style.offset_right));
+    assert_eq!(
+        format!("{:?}", style.offset_top),
+        format!("{:?}", style.offset_bottom)
+    );
+    assert_eq!(
+        format!("{:?}", style.offset_left),
+        format!("{:?}", style.offset_right)
+    );
 }
 
 #[test]

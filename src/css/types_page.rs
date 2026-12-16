@@ -119,4 +119,3 @@ impl PageRules {
         rule
     }
 }
-

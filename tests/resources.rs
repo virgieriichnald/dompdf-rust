@@ -82,7 +82,11 @@ fn restricts_local_resources_with_chroot() {
 fn self_importing_stylesheet_does_not_loop() {
     let dir = std::env::temp_dir().join(format!("html2pdf-import-loop-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("loop.css"), "@import \"loop.css\"; p { color: red }").unwrap();
+    std::fs::write(
+        dir.join("loop.css"),
+        "@import \"loop.css\"; p { color: red }",
+    )
+    .unwrap();
     let pdf = html2pdf_rs::render_html_with_base(
         "<link rel=\"stylesheet\" href=\"loop.css\"><p>Looped</p>",
         &dir,
@@ -95,18 +99,26 @@ fn self_importing_stylesheet_does_not_loop() {
 
 #[test]
 fn local_files_outside_the_document_folder_need_a_chroot() {
-    let directory = std::env::temp_dir().join(format!("html2pdf-default-chroot-{}", std::process::id()));
+    let directory =
+        std::env::temp_dir().join(format!("html2pdf-default-chroot-{}", std::process::id()));
     let document = directory.join("doc");
     std::fs::create_dir_all(&document).unwrap();
     // A 3x2 PNG, told apart from the broken-image placeholder by its width.
     let mut image = Vec::new();
     image::RgbImage::new(3, 2)
-        .write_to(&mut std::io::Cursor::new(&mut image), image::ImageFormat::Png)
+        .write_to(
+            &mut std::io::Cursor::new(&mut image),
+            image::ImageFormat::Png,
+        )
         .unwrap();
     std::fs::write(document.join("inside.png"), &image).unwrap();
     std::fs::write(directory.join("outside.png"), &image).unwrap();
     let images = |options: &html2pdf_rs::Options, src: &str| {
-        let pdf = html2pdf_rs::render_html_with_options(&format!("<img src=\"{src}\">"), &document, options);
+        let pdf = html2pdf_rs::render_html_with_options(
+            &format!("<img src=\"{src}\">"),
+            &document,
+            options,
+        );
         String::from_utf8_lossy(&pdf).matches("/Width 3").count()
     };
     let default = html2pdf_rs::Options::default();

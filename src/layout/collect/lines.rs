@@ -47,10 +47,7 @@ impl Collector {
             let border_extra = self
                 .block
                 .border
-                .map(|border| {
-                    (border.side_width(3))
-                        + (border.side_width(1))
-                })
+                .map(|border| (border.side_width(3)) + (border.side_width(1)))
                 .unwrap_or(0.0);
             let padding_extra = self.block.padding_left + self.block.padding_right + border_extra;
             // `max_width` already excludes margins, border and padding, so an

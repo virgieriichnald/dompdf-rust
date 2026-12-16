@@ -357,9 +357,7 @@ impl Style {
     fn horizontal_box_extra(&self) -> f32 {
         let border = self
             .border
-            .map(|border| {
-                border.side_width(3) + border.side_width(1)
-            })
+            .map(|border| border.side_width(3) + border.side_width(1))
             .unwrap_or(0.0);
         self.padding_left_pt() + self.padding_right_pt() + border
     }
@@ -367,9 +365,7 @@ impl Style {
     fn vertical_box_extra(&self) -> f32 {
         let border = self
             .border
-            .map(|border| {
-                border.side_width(0) + border.side_width(2)
-            })
+            .map(|border| border.side_width(0) + border.side_width(2))
             .unwrap_or(0.0);
         self.padding_top_pt() + self.padding_bottom_pt() + border
     }

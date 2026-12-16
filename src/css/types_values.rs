@@ -1,5 +1,5 @@
-use scraper::Selector;
 use super::*;
+use scraper::Selector;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Length {
@@ -149,4 +149,3 @@ pub struct Rule {
     pub origin: u32,
     pub pseudo: PseudoElement,
 }
-

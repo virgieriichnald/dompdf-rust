@@ -1,8 +1,10 @@
-use super::*;
-use super::background::{absolute_background_offset, background_box_rect, draw_border_side, rounded_rect_path};
+use super::background::{
+    absolute_background_offset, background_box_rect, draw_border_side, rounded_rect_path,
+};
 use super::font::{encode_font_text, font_resource, to_cids};
 use super::line::{apply_line_effects, inline_width, line_start_x, struct_role_name};
 use super::vector::{draw_vector_image, vector_image};
+use super::*;
 
 pub(super) fn build_content(
     page: &Page,

@@ -72,7 +72,11 @@ pub(super) fn collect_matching_declarations(
     declarations
 }
 
-pub(super) fn apply_cascaded(style: &mut Style, parent: &Style, mut declarations: Vec<CascadedDeclaration>) {
+pub(super) fn apply_cascaded(
+    style: &mut Style,
+    parent: &Style,
+    mut declarations: Vec<CascadedDeclaration>,
+) {
     declarations.sort_by_key(|(important, origin, specificity, order, _)| {
         (*important, *origin, *specificity, *order)
     });

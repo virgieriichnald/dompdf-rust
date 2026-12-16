@@ -1,5 +1,5 @@
-use super::*;
 use super::postprocess::{next_top_keyword, stream_layout};
+use super::*;
 
 pub(super) struct Encryption {
     pub(super) object_id: u32,

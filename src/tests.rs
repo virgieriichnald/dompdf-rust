@@ -4,20 +4,40 @@ use crate::resources::{ResourcePolicy, is_prefixed_path, read_bytes, remote_host
 
 #[test]
 fn remote_host_ignores_user_info_port_and_path() {
-    assert_eq!(remote_host("https://CDN.ok.com/a.png").as_deref(), Some("cdn.ok.com"));
-    assert_eq!(remote_host("http://evil.com@cdn.ok.com:8080/x").as_deref(), Some("cdn.ok.com"));
-    assert_eq!(remote_host("https://cdn.ok.com?x=@evil.com").as_deref(), Some("cdn.ok.com"));
+    assert_eq!(
+        remote_host("https://CDN.ok.com/a.png").as_deref(),
+        Some("cdn.ok.com")
+    );
+    assert_eq!(
+        remote_host("http://evil.com@cdn.ok.com:8080/x").as_deref(),
+        Some("cdn.ok.com")
+    );
+    assert_eq!(
+        remote_host("https://cdn.ok.com?x=@evil.com").as_deref(),
+        Some("cdn.ok.com")
+    );
     assert_eq!(remote_host("https:///nohost"), None);
-    assert_eq!(remote_host("http://internal.host\\@allowed.example/x").as_deref(), Some("internal.host"));
+    assert_eq!(
+        remote_host("http://internal.host\\@allowed.example/x").as_deref(),
+        Some("internal.host")
+    );
 }
 
 #[test]
 fn backslash_urls_are_never_allowed() {
-    let policy = ResourcePolicy::default().remote_enabled().allow_remote_host("allowed.example");
+    let policy = ResourcePolicy::default()
+        .remote_enabled()
+        .allow_remote_host("allowed.example");
     assert!(policy.allows_remote_url("https://allowed.example/x"));
     assert!(!policy.allows_remote_url("http://internal.host\\@allowed.example/x"));
     assert!(!policy.allows_remote_url("https://allowed.example/x\\..\\y"));
-    assert!(resolve_url("https://allowed.example/a", "https://other.example\\@allowed.example/").is_none());
+    assert!(
+        resolve_url(
+            "https://allowed.example/a",
+            "https://other.example\\@allowed.example/"
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -42,7 +62,9 @@ fn unc_and_drive_sources_are_detected_as_prefixed() {
 
 #[test]
 fn allowlist_matches_host_and_subdomains_only() {
-    let policy = ResourcePolicy::default().remote_enabled().allow_remote_host("ok.com");
+    let policy = ResourcePolicy::default()
+        .remote_enabled()
+        .allow_remote_host("ok.com");
     assert!(policy.allows_remote_url("https://ok.com/a"));
     assert!(policy.allows_remote_url("https://cdn.ok.com/a"));
     assert!(!policy.allows_remote_url("https://notok.com/a"));
@@ -54,11 +76,26 @@ fn allowlist_matches_host_and_subdomains_only() {
 #[test]
 fn redirect_locations_resolve_against_the_current_url() {
     let current = "https://ok.com/img/a.png?x=1/2";
-    assert_eq!(resolve_url(current, "https://other.com/b").as_deref(), Some("https://other.com/b"));
-    assert_eq!(resolve_url(current, "//other.com/b").as_deref(), Some("https://other.com/b"));
-    assert_eq!(resolve_url(current, "/b.png").as_deref(), Some("https://ok.com/b.png"));
-    assert_eq!(resolve_url(current, "b.png").as_deref(), Some("https://ok.com/img/b.png"));
-    assert_eq!(resolve_url("https://ok.com", "b.png").as_deref(), Some("https://ok.com/b.png"));
+    assert_eq!(
+        resolve_url(current, "https://other.com/b").as_deref(),
+        Some("https://other.com/b")
+    );
+    assert_eq!(
+        resolve_url(current, "//other.com/b").as_deref(),
+        Some("https://other.com/b")
+    );
+    assert_eq!(
+        resolve_url(current, "/b.png").as_deref(),
+        Some("https://ok.com/b.png")
+    );
+    assert_eq!(
+        resolve_url(current, "b.png").as_deref(),
+        Some("https://ok.com/img/b.png")
+    );
+    assert_eq!(
+        resolve_url("https://ok.com", "b.png").as_deref(),
+        Some("https://ok.com/b.png")
+    );
 }
 
 #[test]
@@ -86,8 +123,16 @@ fn redirects_are_followed_only_inside_the_allowlist() {
             stream.write_all(response.as_bytes()).unwrap();
         }
     });
-    let policy = ResourcePolicy::default().remote_enabled().allow_remote_host("127.0.0.1");
-    let fetch = |path: &str| read_bytes(&format!("http://127.0.0.1:{port}{path}"), Path::new("."), &policy);
+    let policy = ResourcePolicy::default()
+        .remote_enabled()
+        .allow_remote_host("127.0.0.1");
+    let fetch = |path: &str| {
+        read_bytes(
+            &format!("http://127.0.0.1:{port}{path}"),
+            Path::new("."),
+            &policy,
+        )
+    };
 
     let direct = fetch("/ok");
     let inside = fetch("/inside");

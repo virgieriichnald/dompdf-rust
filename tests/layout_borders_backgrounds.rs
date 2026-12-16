@@ -116,9 +116,8 @@ fn renders_individual_border_radius_corners() {
 
 #[test]
 fn currentcolor_border_uses_text_colour() {
-    let pdf = html2pdf_rs::render_html(
-        "<p style=\"color:red;border:1px solid currentcolor\">X</p>",
-    );
+    let pdf =
+        html2pdf_rs::render_html("<p style=\"color:red;border:1px solid currentcolor\">X</p>");
     let raw = String::from_utf8_lossy(&pdf);
     assert!(raw.matches("1 0 0 rg").count() >= 2);
 }
@@ -156,7 +155,10 @@ fn bordered_block_draws_top_and_bottom_once() {
     );
     let raw = String::from_utf8_lossy(&pdf);
     // One rect per line for each side edge, plus one top and one bottom for the block.
-    let mut ys: Vec<i64> = text_matrices(&raw).iter().map(|(_, y)| (*y * 10.0) as i64).collect();
+    let mut ys: Vec<i64> = text_matrices(&raw)
+        .iter()
+        .map(|(_, y)| (*y * 10.0) as i64)
+        .collect();
     ys.sort();
     ys.dedup();
     let lines = ys.len();
@@ -166,23 +168,29 @@ fn bordered_block_draws_top_and_bottom_once() {
 
 #[test]
 fn per_corner_radius_draws_curves() {
-    let plain = html2pdf_rs::render_html(
-        "<div style=\"border:1px solid red;width:100px\">X</div>",
-    );
+    let plain = html2pdf_rs::render_html("<div style=\"border:1px solid red;width:100px\">X</div>");
     let rounded = html2pdf_rs::render_html(
         "<div style=\"border:1px solid red;width:100px;border-top-left-radius:10px\">X</div>",
     );
     let plain = String::from_utf8_lossy(&plain).matches(" c\n").count();
     let rounded_raw = String::from_utf8_lossy(&rounded).to_string();
     let rounded_count = rounded_raw.matches(" c\n").count();
-    assert!(rounded_count > plain, "plain {plain}, rounded {rounded_count}");
+    assert!(
+        rounded_count > plain,
+        "plain {plain}, rounded {rounded_count}"
+    );
     // The rounded path starts at (left + radius, top). Only the top-left corner is
     // rounded, so a curve must end on that same top edge at that same x.
-    let start = rounded_raw.lines().find(|line| line.ends_with(" m")).unwrap();
+    let start = rounded_raw
+        .lines()
+        .find(|line| line.ends_with(" m"))
+        .unwrap();
     let mut parts = start.split_whitespace();
     let (x, y) = (parts.next().unwrap(), parts.next().unwrap());
     assert!(
-        rounded_raw.lines().any(|line| line.ends_with(&format!(" {x} {y} c"))),
+        rounded_raw
+            .lines()
+            .any(|line| line.ends_with(&format!(" {x} {y} c"))),
         "no curve at the top-left corner"
     );
 }

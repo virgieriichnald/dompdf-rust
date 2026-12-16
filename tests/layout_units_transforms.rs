@@ -56,9 +56,7 @@ fn resolves_calc_percent_against_containing_width() {
 
 #[test]
 fn rotate_transform_emits_rotation_matrix() {
-    let pdf = html2pdf_rs::render_html(
-        "<div style=\"transform:rotate(90deg)\">Turned</div>",
-    );
+    let pdf = html2pdf_rs::render_html("<div style=\"transform:rotate(90deg)\">Turned</div>");
     let raw = String::from_utf8_lossy(&pdf);
     assert!(raw.contains(" cm"));
     assert!(raw.contains("-1 1 "));

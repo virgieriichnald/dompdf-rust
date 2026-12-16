@@ -130,4 +130,3 @@ pub(super) fn strip_comments(input: &str) -> String {
 
     output
 }
-

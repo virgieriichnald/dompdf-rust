@@ -101,13 +101,16 @@ impl Collector {
             visible: !style.visibility_hidden,
         }));
         self.width += width;
-        self.height = self
-            .height
-            .max(height)
-            .max(self.text_line_height(style));
+        self.height = self.height.max(height).max(self.text_line_height(style));
     }
 
-    pub(in crate::layout) fn push_form_item(&mut self, control: FormControl, width: f32, height: f32, style: &Style) {
+    pub(in crate::layout) fn push_form_item(
+        &mut self,
+        control: FormControl,
+        width: f32,
+        height: f32,
+        style: &Style,
+    ) {
         let line_height = height.max(self.text_line_height(style));
         self.prepare_line(line_height);
         if !self.current.is_empty() && self.width + width > self.line_max_width {
@@ -121,9 +124,6 @@ impl Collector {
             visible: !style.visibility_hidden,
         }));
         self.width += width;
-        self.height = self
-            .height
-            .max(height)
-            .max(self.text_line_height(style));
+        self.height = self.height.max(height).max(self.text_line_height(style));
     }
 }

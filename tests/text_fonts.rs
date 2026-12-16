@@ -316,11 +316,8 @@ fn font_subsetting_shrinks_embedded_truetype() {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let html = "<style>@font-face{font-family:F;src:url('DejaVuSans.woff2');}\
                 p{font-family:F}</style><p>Hi</p>";
-    let subset = html2pdf_rs::render_html_with_options(
-        html,
-        &fixtures,
-        &html2pdf_rs::Options::default(),
-    );
+    let subset =
+        html2pdf_rs::render_html_with_options(html, &fixtures, &html2pdf_rs::Options::default());
     let full = html2pdf_rs::render_html_with_options(
         html,
         &fixtures,
@@ -348,7 +345,10 @@ fn cid_font_widths_are_sorted_by_glyph_id() {
     let raw = String::from_utf8_lossy(&pdf);
     let glyph_ids = cid_width_glyph_ids(&raw);
 
-    assert!(glyph_ids.len() > 3, "expected several glyph widths, got {glyph_ids:?}");
+    assert!(
+        glyph_ids.len() > 3,
+        "expected several glyph widths, got {glyph_ids:?}"
+    );
     assert!(
         glyph_ids.windows(2).all(|pair| pair[0] < pair[1]),
         "/W glyph ids must be strictly ascending (sorted, no duplicates): {glyph_ids:?}"

@@ -147,7 +147,11 @@ impl Collector {
         }
     }
 
-    pub(in crate::layout) fn check_forced_page_break(&mut self, tag: &str, break_before: PageBreak) {
+    pub(in crate::layout) fn check_forced_page_break(
+        &mut self,
+        tag: &str,
+        break_before: PageBreak,
+    ) {
         if self.page_full || self.suppress_breaks > 0 || tag == "body" || !break_before.is_forced()
         {
             return;

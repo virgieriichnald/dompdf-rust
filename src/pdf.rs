@@ -836,11 +836,20 @@ fn write_embedded_font(
     .cid_to_gid_map_predefined(Name(b"Identity"));
     {
         let mut widths = cid.widths();
-        for (ch, glyph) in sorted_glyphs(font) {
-            if used_chars.contains(&ch) {
+        // /W entries must be in ascending CID (glyph id) order, so sort by glyph, not char
+        let mut by_glyph: Vec<(u16, f32)> = sorted_glyphs(font)
+            .into_iter()
+            .filter(|(ch, _)| used_chars.contains(ch))
+            .map(|(ch, glyph)| {
                 let width = font.advance.get(&ch).copied().unwrap_or(0.5) * 1000.0;
-                widths.consecutive(glyph, [width]);
-            }
+                (glyph, width)
+            })
+            .collect();
+        by_glyph.sort_by_key(|&(glyph, _)| glyph);
+        // shortcut: dedup assumes advance depends only on the glyph (true for load_font), revisit if per-char advances appear
+        by_glyph.dedup_by_key(|&mut (glyph, _)| glyph);
+        for (glyph, width) in by_glyph {
+            widths.consecutive(glyph, [width]);
         }
         widths.finish();
     }

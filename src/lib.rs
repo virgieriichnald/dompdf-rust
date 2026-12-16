@@ -105,6 +105,7 @@ fn remote_host(src: &str) -> Option<String> {
 pub(crate) fn is_prefixed_path(src: &str) -> bool {
     src.starts_with(r"\\")
         || src.starts_with("//")
+        || src.as_bytes().get(1) == Some(&b':')
         || Path::new(src)
             .components()
             .any(|c| matches!(c, std::path::Component::Prefix(_)))

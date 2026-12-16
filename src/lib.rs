@@ -67,7 +67,8 @@ impl ResourcePolicy {
     }
 
     fn allows_remote_url(&self, src: &str) -> bool {
-        if !self.remote_enabled {
+        // WHATWG parsing (used by ureq) treats '\' like '/', so a backslash can move the host.
+        if !self.remote_enabled || src.contains('\\') {
             return false;
         }
         if self.allowed_remote_hosts.is_empty() {
@@ -89,12 +90,24 @@ fn is_remote(src: &str) -> bool {
 
 fn remote_host(src: &str) -> Option<String> {
     let rest = src.split_once("://")?.1;
-    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
+    if authority.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
     let host = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
     let host = host.split(':').next()?;
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// True for UNC, device and drive-prefixed paths. Opening them can contact an SMB server on Windows.
+pub(crate) fn is_prefixed_path(src: &str) -> bool {
+    src.starts_with(r"\\")
+        || src.starts_with("//")
+        || Path::new(src)
+            .components()
+            .any(|c| matches!(c, std::path::Component::Prefix(_)))
 }
 
 pub fn read_bytes(src: &str, base: &Path, policy: &ResourcePolicy) -> Option<Vec<u8>> {
@@ -108,6 +121,9 @@ pub fn read_bytes(src: &str, base: &Path, policy: &ResourcePolicy) -> Option<Vec
         return fetch_remote(src, policy);
     }
 
+    if is_prefixed_path(src) {
+        return None;
+    }
     let path = base.join(src);
     if let Some(root) = &policy.chroot {
         let root = std::fs::canonicalize(root).ok()?;
@@ -151,6 +167,9 @@ fn fetch_remote(src: &str, policy: &ResourcePolicy) -> Option<Vec<u8>> {
 
 /// Resolves a redirect `location` against the URL that returned it.
 fn resolve_url(current: &str, location: &str) -> Option<String> {
+    if location.contains('\\') {
+        return None;
+    }
     if is_remote(location) {
         return Some(location.to_string());
     }
@@ -497,6 +516,25 @@ mod tests {
         assert_eq!(remote_host("http://evil.com@cdn.ok.com:8080/x").as_deref(), Some("cdn.ok.com"));
         assert_eq!(remote_host("https://cdn.ok.com?x=@evil.com").as_deref(), Some("cdn.ok.com"));
         assert_eq!(remote_host("https:///nohost"), None);
+        assert_eq!(remote_host("http://internal.host\\@allowed.example/x").as_deref(), Some("internal.host"));
+    }
+
+    #[test]
+    fn backslash_urls_are_never_allowed() {
+        let policy = ResourcePolicy::default().remote_enabled().allow_remote_host("allowed.example");
+        assert!(policy.allows_remote_url("https://allowed.example/x"));
+        assert!(!policy.allows_remote_url("http://internal.host\\@allowed.example/x"));
+        assert!(!policy.allows_remote_url("https://allowed.example/x\\..\\y"));
+        assert!(resolve_url("https://allowed.example/a", "https://other.example\\@allowed.example/").is_none());
+    }
+
+    #[test]
+    fn unc_and_drive_sources_are_detected_as_prefixed() {
+        assert!(is_prefixed_path(r"\\attacker\share\a.png"));
+        assert!(is_prefixed_path("//attacker/share/a.png"));
+        assert!(is_prefixed_path("C:/Windows/win.ini"));
+        assert!(!is_prefixed_path("img/a.png"));
+        assert!(!is_prefixed_path("/img/a.png"));
     }
 
     #[test]

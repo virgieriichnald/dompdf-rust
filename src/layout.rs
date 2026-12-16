@@ -1091,7 +1091,8 @@ fn resolve_base(html: &Html, base: &Path) -> PathBuf {
     if href.starts_with("data:")
         || href.starts_with("http://")
         || href.starts_with("https://")
-        || href.starts_with("//")
+        || href.starts_with(['/', '\\'])
+        || crate::is_prefixed_path(href)
     {
         return base.to_path_buf();
     }
@@ -2800,11 +2801,31 @@ fn load_image_bytes(bytes: &[u8]) -> Option<ImageAsset> {
     })
 }
 
+// Caps inline SVG canvas size so a hostile width/height cannot force a huge allocation.
+const MAX_SVG_SIDE: u32 = 16_384;
+const MAX_SVG_PIXELS: u64 = 64 * 1024 * 1024;
+
+/// usvg options with string hrefs disabled, so inline SVG cannot read local files.
+/// Data URIs still decode through the default resolver.
+fn svg_options() -> resvg::usvg::Options<'static> {
+    let mut options = resvg::usvg::Options::default();
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    options
+}
+
 fn render_svg(svg: &str) -> Option<ImageAsset> {
-    let options = resvg::usvg::Options::default();
+    let options = svg_options();
     let tree = resvg::usvg::Tree::from_str(svg, &options).ok()?;
     let width = tree.size().width().max(1.0) as u32;
     let height = tree.size().height().max(1.0) as u32;
+    if width == 0
+        || height == 0
+        || width > MAX_SVG_SIDE
+        || height > MAX_SVG_SIDE
+        || width as u64 * height as u64 > MAX_SVG_PIXELS
+    {
+        return None;
+    }
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
     resvg::render(
         &tree,
@@ -5651,6 +5672,21 @@ mod font_tests {
         assert!(font.glyphs.contains_key(&'α'));
         assert!(font.glyphs.contains_key(&'Ж'));
         assert!(font.glyphs.contains_key(&'✓'));
+    }
+
+    #[test]
+    fn render_svg_rejects_oversized_and_blocks_file_hrefs() {
+        let side = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16385" height="1"/>"#;
+        assert!(render_svg(side).is_none());
+        let pixels = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10000" height="10000"/>"#;
+        assert!(render_svg(pixels).is_none());
+
+        let file = std::env::temp_dir().join("html2pdf_svg_href_probe.png");
+        std::fs::write(&file, b"not really a png").expect("write probe");
+        let options = svg_options();
+        let href = file.to_string_lossy().into_owned();
+        assert!((options.image_href_resolver.resolve_string)(&href, &options).is_none());
+        let _ = std::fs::remove_file(&file);
     }
 }
 

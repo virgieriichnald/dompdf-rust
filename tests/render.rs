@@ -2854,3 +2854,57 @@ fn encrypted_names_hide_destinations_and_radio_values() {
     );
     assert!(!raw.contains("ZQRAD22"), "radio value left in plaintext");
 }
+
+#[test]
+fn cid_font_widths_are_sorted_by_glyph_id() {
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
+    let pdf = html2pdf_rs::render_html_with_base(
+        "<style>@font-face{font-family:DejaVu;src:url('DejaVuSans.ttf');}\
+         p{font-family:DejaVu}</style><p>zyx Halo Unicode ABC Halo</p>",
+        &base,
+    );
+    let raw = String::from_utf8_lossy(&pdf);
+    let glyph_ids = cid_width_glyph_ids(&raw);
+
+    assert!(glyph_ids.len() > 3, "expected several glyph widths, got {glyph_ids:?}");
+    assert!(
+        glyph_ids.windows(2).all(|pair| pair[0] < pair[1]),
+        "/W glyph ids must be strictly ascending (sorted, no duplicates): {glyph_ids:?}"
+    );
+}
+
+// Expands the CIDFont /W array into the glyph ids it covers, in written order.
+fn cid_width_glyph_ids(raw: &str) -> Vec<u32> {
+    let body = &raw[raw.find("/W [").expect("CIDFont /W array") + 4..];
+    // Find the bracket that closes /W, so nested width arrays do not end the scan early.
+    let mut depth = 1;
+    let end = body
+        .char_indices()
+        .find_map(|(index, ch)| {
+            match ch {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(index)
+        })
+        .expect("unterminated /W array");
+    let mut tokens = body[..end].split_whitespace();
+    let mut ids = Vec::new();
+    while let Some(first) = tokens.next() {
+        let first: u32 = first.parse().expect("glyph id");
+        let mut count = 0;
+        let mut token = tokens.next().expect("width array");
+        loop {
+            if !token.trim_matches(['[', ']']).is_empty() {
+                count += 1;
+            }
+            if token.ends_with(']') {
+                break;
+            }
+            token = tokens.next().expect("width array");
+        }
+        ids.extend(first..first + count);
+    }
+    ids
+}

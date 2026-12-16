@@ -103,12 +103,37 @@ fn remote_host(src: &str) -> Option<String> {
 
 /// True for UNC, device and drive-prefixed paths. Opening them can contact an SMB server on Windows.
 pub(crate) fn is_prefixed_path(src: &str) -> bool {
-    src.starts_with(r"\\")
-        || src.starts_with("//")
-        || src.as_bytes().get(1) == Some(&b':')
+    let bytes = src.as_bytes();
+    let is_sep = |b: u8| b == b'/' || b == b'\\';
+    (bytes.len() >= 2 && is_sep(bytes[0]) && is_sep(bytes[1]))
+        || bytes.get(1) == Some(&b':')
         || Path::new(src)
             .components()
             .any(|c| matches!(c, std::path::Component::Prefix(_)))
+        || is_windows_device_name(src)
+}
+
+/// Windows device names (CON, NUL, COM1...) block or hang when read, even with an extension.
+/// Blocked on every platform, so a file named `nul.png` cannot be loaded anywhere.
+fn is_windows_device_name(src: &str) -> bool {
+    let trimmed = src.trim_end_matches(['/', '\\', '.', ' ']);
+    let name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    // "CON:stream" names the device too, and superscript digits map to them on Windows.
+    let stem = name.split(['.', ':']).next().unwrap_or(name);
+    let stem = stem.trim_end_matches([' ', '.']).to_ascii_uppercase();
+    let stem = stem
+        .chars()
+        .map(|c| match c {
+            '¹' => '1',
+            '²' => '2',
+            '³' => '3',
+            other => other,
+        })
+        .collect::<String>();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit())
 }
 
 pub fn read_bytes(src: &str, base: &Path, policy: &ResourcePolicy) -> Option<Vec<u8>> {
@@ -534,6 +559,17 @@ mod tests {
         assert!(is_prefixed_path(r"\\attacker\share\a.png"));
         assert!(is_prefixed_path("//attacker/share/a.png"));
         assert!(is_prefixed_path("C:/Windows/win.ini"));
+        assert!(is_prefixed_path("CON"));
+        assert!(is_prefixed_path("dir/nul.png"));
+        assert!(is_prefixed_path("com1.txt"));
+        assert!(is_prefixed_path(r"\/attacker\share\a.png"));
+        assert!(is_prefixed_path("nul/"));
+        assert!(is_prefixed_path("NUL."));
+        assert!(is_prefixed_path("CON .txt"));
+        assert!(is_prefixed_path("CON:stream.png"));
+        assert!(is_prefixed_path("COM¹.png"));
+        assert!(!is_prefixed_path("/img/a.png"));
+        assert!(!is_prefixed_path("console.png"));
         assert!(!is_prefixed_path("img/a.png"));
         assert!(!is_prefixed_path("/img/a.png"));
     }

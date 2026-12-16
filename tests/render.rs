@@ -2860,7 +2860,7 @@ fn cid_font_widths_are_sorted_by_glyph_id() {
     let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
     let pdf = html2pdf_rs::render_html_with_base(
         "<style>@font-face{font-family:DejaVu;src:url('DejaVuSans.ttf');}\
-         p{font-family:DejaVu}</style><p>zyx Halo Unicode ABC Halo</p>",
+         p{font-family:DejaVu}</style><p>zyx Halo Жж ABC Halo</p>",
         &base,
     );
     let raw = String::from_utf8_lossy(&pdf);

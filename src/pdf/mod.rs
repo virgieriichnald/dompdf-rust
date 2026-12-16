@@ -19,20 +19,25 @@ use crate::layout::{
     StructureRole, VectorImage, VectorSegment, load_pdf_a_font, measure,
 };
 
-mod draw;
+mod background;
+mod build_content;
 mod encrypt;
 mod font;
 mod form;
+mod line;
 mod meta;
 mod outline;
 mod postprocess;
+mod vector;
 
-use self::draw::{build_content, collect_opacities, inline_width, struct_role_kind};
+use self::build_content::build_content;
 use self::encrypt::encrypts;
+use self::line::{inline_width, struct_role_kind};
 use self::font::{collect_used_chars, hidden_name, write_embedded_font};
 use self::form::{write_form_field, write_link};
 use self::outline::{FontRefs, FormFont, FormRefs, build_outline_nodes, outline_descendant_count};
 use self::postprocess::postprocess_pdf;
+use self::vector::collect_opacities;
 
 /// # Panics
 /// When encryption is requested and the encrypted output cannot be built, this panics
